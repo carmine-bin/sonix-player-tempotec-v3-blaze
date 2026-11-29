@@ -16,6 +16,7 @@
 #include "src/system/device/power.h"
 #include "src/system/core/utils.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -2935,6 +2936,7 @@ static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t 
 // Play routine for uncompressed WAV files: PCM data is streamed straight from
 // the file, no decode step needed.
 static void play_decoded_file(const char *filepath, decode_format_t format);
+static bool output_takes_rate(int rate);
 
 // What a seek does to the queued audio.
 //
@@ -3021,6 +3023,14 @@ static void play_wav_file(const char *filepath) {
 	int ch = downmix_needed(info.channels) ? 2 : info.channels;
 	if (ch != info.channels) {
 		info.out_bits = 32;
+	}
+
+	// A rate the output does not take: the decoded path has the converter
+	// (A11), and libsndfile reads the file for it.
+	if (!output_takes_rate(info.sample_rate) && sndfile_available()) {
+		fclose(f);
+		play_decoded_file(filepath, DECODE_FORMAT_SNDFILE);
+		return;
 	}
 
 	// Progress, seeks and pauses count bytes of the file, not of what reaches the device.
@@ -3543,6 +3553,110 @@ static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate,
 	return chunk * (snd_pcm_uframes_t)decim;
 }
 
+// ---------------------------------------------------------------------------
+// The rates the output takes as they are (A11)
+//
+// The card is opened through alsa's plug, which takes any rate and converts
+// whatever the hardware does not do with a straight line between samples --
+// silently: the log said "asked for 22050, got 22050". The Blaze's own DAC
+// takes 8, 16, 32, 44.1, 48 kHz and their doubles up to 768, not 11.025, 22.05
+// or 64 kHz (measured over ADB, 29 Nov 2026), and audiobooks and podcasts at
+// 22.05 kHz are common. A USB DAC may take far fewer.
+//
+// So the output is asked once which of the usual rates it takes, with the
+// resampling switched off, and a track at any other rate is converted by the
+// player (resample.h) to the nearest one it does: its own doubled while that
+// stays in the family (22.05 to 44.1, 24 to 48), or else the closest. Bluetooth
+// is A5's (bluetooth_converts). A device busy when asked is asked again at the
+// next track; until then the plug converts, as before.
+// ---------------------------------------------------------------------------
+
+static const int KNOWN_RATES[] = {8000,  11025, 12000,	16000,	22050,	24000,	32000,	44100,	48000,
+								  64000, 88200, 96000,	176400, 192000, 352800, 384000, 705600, 768000};
+#define KNOWN_RATE_COUNT ((int)(sizeof(KNOWN_RATES) / sizeof(KNOWN_RATES[0])))
+
+static char rates_device[sizeof(output_pcm)]; // the output the mask is for
+static unsigned rates_mask;					  // bit i: KNOWN_RATES[i] taken as it is
+static bool rates_known;
+
+static int known_rate_index(int rate) {
+	for (int i = 0; i < KNOWN_RATE_COUNT; i++) {
+		if (KNOWN_RATES[i] == rate) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void probe_output_rates(const char *device) {
+	if (rates_known && strcmp(device, rates_device) == 0) {
+		return;
+	}
+	snd_pcm_t *pcm = NULL;
+	if (snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK | SND_PCM_NO_AUTO_RESAMPLE) < 0) {
+		return; // busy, most likely: asked again at the next track
+	}
+	snd_pcm_hw_params_t *hw;
+	snd_pcm_hw_params_alloca(&hw);
+	unsigned mask = 0;
+	char list[256] = "";
+	if (snd_pcm_hw_params_any(pcm, hw) >= 0) {
+		for (int i = 0; i < KNOWN_RATE_COUNT; i++) {
+			if (snd_pcm_hw_params_test_rate(pcm, hw, (unsigned)KNOWN_RATES[i], 0) == 0) {
+				mask |= 1u << i;
+				size_t at = strlen(list);
+				snprintf(list + at, sizeof(list) - at, " %d", KNOWN_RATES[i]);
+			}
+		}
+	}
+	snd_pcm_close(pcm);
+	if (!mask) {
+		return; // a device that answers nothing: leave it to the plug
+	}
+	rates_mask = mask;
+	rates_known = true;
+	snprintf(rates_device, sizeof(rates_device), "%s", device);
+	fprintf(stderr, "audio: '%s' takes%s Hz as they are\n", device, list);
+}
+
+// Whether the output plays `rate` without anything converting it.
+static bool output_takes_rate(int rate) {
+	if (output_is_bluetooth()) {
+		return true; // bluetooth_converts() has it
+	}
+	char device[sizeof(output_pcm)];
+	audio_get_output_device(device, sizeof(device));
+	probe_output_rates(device);
+	int i = known_rate_index(rate);
+	if (!rates_known || strcmp(device, rates_device) != 0 || i < 0) {
+		return true; // not known: as before
+	}
+	return (rates_mask >> i) & 1u;
+}
+
+// The rate to convert `rate` to: doubled while the output does not take it
+// and it stays under 768 kHz, else the taken rate closest in ratio. 0 if none.
+static int output_rate_for(int rate) {
+	for (int r = rate * 2; r <= 768000; r *= 2) {
+		int i = known_rate_index(r);
+		if (i >= 0 && ((rates_mask >> i) & 1u)) {
+			return r;
+		}
+	}
+	int best = 0;
+	double best_dist = 1e9;
+	for (int i = 0; i < KNOWN_RATE_COUNT; i++) {
+		if ((rates_mask >> i) & 1u) {
+			double d = fabs(log((double)KNOWN_RATES[i] / rate));
+			if (d < best_dist) {
+				best_dist = d;
+				best = KNOWN_RATES[i];
+			}
+		}
+	}
+	return best;
+}
+
 // Whether a stream at `rate` would have to be converted for the headphones:
 // Bluetooth out, their rate known and another one, and the setting that asks
 // them to follow the track off (see open_bluetooth_at_rate).
@@ -3727,9 +3841,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	if (downmix_needed(src_channels)) {
 		out_bits = 32;
 	}
-	// Headphones at another rate than the track: the player converts (A5,
-	// below), in S32.
-	if (!passthrough && bluetooth_converts(sample_rate)) {
+	// Headphones at another rate than the track, or an output that does not
+	// take it at all: the player converts (A5, A11, below), in S32.
+	if (!passthrough && (bluetooth_converts(sample_rate) || !output_takes_rate(sample_rate))) {
 		out_bits = 32;
 	}
 	if (usb_native_format != SND_PCM_FORMAT_UNKNOWN) {
@@ -3761,6 +3875,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// nothing left to convert. Before the effects, like the decimator: the
 	// chain runs at the rate that is heard.
 	resampler_t *converter = NULL;
+	int stage_rate = out_rate; // what the decimator hands on, which is what the converter takes
 	if (!passthrough && out_bits == 32 && channels <= 2 && bluetooth_converts(out_rate)) {
 		int sink = (int)bluetooth_sink_rate();
 		converter = resample_open(channels, out_rate, sink);
@@ -3771,9 +3886,19 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		} else {
 			fprintf(stderr, "audio: no converter for %d -> %d Hz; alsa's plug converts\n", out_rate, sink);
 		}
+	} else if (!passthrough && out_bits == 32 && channels <= 2 && !output_takes_rate(out_rate)) {
+		// And to a rate the output takes as it is (A11).
+		int target = output_rate_for(out_rate);
+		converter = target ? resample_open(channels, out_rate, target) : NULL;
+		if (converter) {
+			fprintf(stderr, "audio: the output does not take %d Hz; converted to %d Hz (%d taps, %d phases)\n",
+					out_rate, target, resample_taps(converter), resample_phases(converter));
+			out_rate = target;
+		} else {
+			fprintf(stderr, "audio: the output does not take %d Hz and nothing here converts it; alsa's plug does\n",
+					out_rate);
+		}
 	}
-	// What the decimator hands on, which is what the converter takes.
-	int stage_rate = converter ? sample_rate / decim_factor : out_rate;
 
 	pthread_mutex_lock(&audio_mutex);
 	progress_total_secs = (double)total_frames / sample_rate;

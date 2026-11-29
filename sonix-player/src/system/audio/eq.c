@@ -1309,6 +1309,45 @@ static const mseb_def_t MSEB_DEFS[] = {
 #define PEQ_SLOT0 (MSEB_FILTERS + EQ_BANDS)
 static biquad_t chain[CHAIN_SLOTS];
 static bool chain_active[CHAIN_SLOTS];
+
+static bool bank_any_active(const bool *active, int from, int to) {
+	for (int b = from; b < to; b++) {
+		if (active[b]) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// ---------------------------------------------------------------------------
+// The change of a setting (A16)
+//
+// New coefficients on the old state make a filter jump: moving a band from
+// -3 to +3 dB put a click at -47 dBFS above 8 kHz. And the level has to move
+// with the filters without ever leaving a boost unguarded. So a rebuild that
+// is not a new stream starts a transition, in three steps:
+//
+//   1. every gain that has to come down glides down (GLIDE_MS, a raised
+//      cosine), still in front of the old filters;
+//   2. the output slides from the old bank to the new one (XFADE_MS, a raised
+//      cosine). Both banks run on the same input all through the transition,
+//      the new one from the old one's state, so by the time it is heard its
+//      own start-up has died away;
+//   3. every gain that goes up glides up, now in front of the new filters.
+//
+// A setting changed during a transition waits for its end (50 ms at most) to
+// be built: the next rebuild starts from a settled chain.
+// ---------------------------------------------------------------------------
+
+#define XFADE_MS 10
+static biquad_t chain_prev[CHAIN_SLOTS];
+static bool prev_active[CHAIN_SLOTS];
+static bool xfading;		  // the old bank is still in the transition
+static int trans_t, trans_end; // frames into the transition, and its length; trans_t == trans_end is none
+static int xfade_start, xfade_len;
+static int glide_len;
+static double pregain_from, mseb_from; // where each gain started
+static int pregain_delay, mseb_delay;  // frames before each starts to move
 // The graphic equaliser and the parametric's headroom: what their samples are
 // scaled by right now, and where their boosts say it should sit.
 static double pregain = 1.0;
@@ -1319,6 +1358,9 @@ static double pregain_target = 1.0;
 // reports it and because it can be positive.
 static double mseb_pregain = 1.0;
 static double mseb_pregain_target = 1.0;
+
+// The glide of both towards their targets, see "the change of a setting".
+#define GLIDE_MS 20
 static float mseb_pregain_db;
 static unsigned built_version;
 static int built_rate;
@@ -1720,6 +1762,13 @@ static void filters_rebuild(int rate) {
 	double max_boost = 0;
 	int active = 0;
 
+	// The bank as it was, to fade out of: none for a new stream.
+	xfading = !rate_changed && bank_any_active(chain_active, 0, CHAIN_SLOTS);
+	if (xfading) {
+		memcpy(chain_prev, chain, sizeof(chain));
+		memcpy(prev_active, chain_active, sizeof(chain_active));
+	}
+
 	// MSEB's gains stay out of max_boost: its level is settled by its own
 	// pre-gain, further down, on the algorithm the stock module uses.
 	for (int i = 0; i < MSEB_FILTERS; i++) {
@@ -1792,6 +1841,24 @@ static void filters_rebuild(int rate) {
 	if (rate_changed) {
 		pregain = pregain_target;
 		mseb_pregain = mseb_pregain_target;
+		trans_t = trans_end = 0;
+	} else {
+		// The transition: what comes down first, then the cross-fade, then
+		// what goes up.
+		glide_len = rate * GLIDE_MS / 1000;
+		bool down = pregain_target < pregain || mseb_pregain_target < mseb_pregain;
+		xfade_start = down ? glide_len : 0;
+		xfade_len = xfading ? rate * XFADE_MS / 1000 : 0;
+		int up_at = xfade_start + xfade_len;
+		pregain_from = pregain;
+		mseb_from = mseb_pregain;
+		pregain_delay = pregain_target < pregain ? 0 : up_at;
+		mseb_delay = mseb_pregain_target < mseb_pregain ? 0 : up_at;
+		trans_t = 0;
+		// Nothing to fade from and nothing to move: no transition at all, so
+		// a chain that ends up flat is left alone at once (bit-perfect).
+		bool moves = xfading || pregain_target != pregain || mseb_pregain_target != mseb_pregain;
+		trans_end = moves ? up_at + glide_len : 0;
 	}
 
 	built_version = settings_version;
@@ -1908,6 +1975,7 @@ int eq_auto_headroom_tenths(void) {
 // two is Sonix's and sits in front of the filters it is protecting.
 #define EQ_PASS_FRAMES 256
 
+static double xfade_buf[EQ_PASS_FRAMES * EQ_MAX_CHANNELS]; // the old bank's pass, during a cross-fade
 static double pass_mseb_gain[EQ_PASS_FRAMES];
 static double pass_gain[EQ_PASS_FRAMES];
 
@@ -2008,21 +2076,22 @@ static void biquad_run_stereo2(biquad_t *f, biquad_t *g, double *buf, int n) {
 	g->z2[1] = gz2r;
 }
 
-// The active filters of slots [from, to), in slot order, two at a time.
-static void slots_run_pass(double *buf, int n, int channels, int from, int to) {
+// The active filters of slots [from, to) of a bank, in slot order, two at a
+// time.
+static void slots_run_pass(biquad_t *bank, const bool *active, double *buf, int n, int channels, int from, int to) {
 	biquad_t *held = NULL; // an active filter waiting for a second one
 	for (int b = from; b < to; b++) {
-		if (!chain_active[b]) {
+		if (!active[b]) {
 			continue;
 		}
 		if (!held) {
-			held = &chain[b];
+			held = &bank[b];
 			continue;
 		}
 		if (channels == 2) {
-			biquad_run_stereo2(held, &chain[b], buf, n);
+			biquad_run_stereo2(held, &bank[b], buf, n);
 		} else {
-			biquad_run_mono2(held, &chain[b], buf, n);
+			biquad_run_mono2(held, &bank[b], buf, n);
 		}
 		held = NULL;
 	}
@@ -2056,70 +2125,78 @@ static void gain_run_const(double *buf, int samples, double gain, bool skip_unit
 	}
 }
 
-static bool slots_any_active(int from, int to) {
-	for (int b = from; b < to; b++) {
-		if (chain_active[b]) {
-			return true;
-		}
+
+static bool slots_any_active(int from, int to) { return bank_any_active(chain_active, from, to); }
+
+// A raised cosine from 0 to 1 over `len` frames, `t` frames in.
+static inline double ramp(int t, int len) {
+	if (t <= 0) {
+		return 0.0;
 	}
-	return false;
+	if (t >= len) {
+		return 1.0;
+	}
+	return 0.5 - 0.5 * cos(M_PI * (double)t / len);
 }
 
-// Both gains move toward their targets a step at a time rather than jumping.
-// The stock MSEB module has no such ramp -- its coefficient is recomputed and
-// used -- so this is a Sonix choice and a deliberate difference: it changes
-// nothing about where the gain settles, only how it gets there, and without it
-// a moving slider crackles.
-static inline void pregain_glide(double step) {
-	if (pregain < pregain_target) {
-		pregain += step;
-		if (pregain > pregain_target) {
-			pregain = pregain_target;
-		}
-	} else if (pregain > pregain_target) {
-		pregain -= step;
-		if (pregain < pregain_target) {
-			pregain = pregain_target;
-		}
-	}
-
-	if (mseb_pregain < mseb_pregain_target) {
-		mseb_pregain += step;
-		if (mseb_pregain > mseb_pregain_target) {
-			mseb_pregain = mseb_pregain_target;
-		}
-	} else if (mseb_pregain > mseb_pregain_target) {
-		mseb_pregain -= step;
-		if (mseb_pregain < mseb_pregain_target) {
-			mseb_pregain = mseb_pregain_target;
-		}
+// The gains one frame further into the transition. The stock MSEB module has
+// no ramp -- its coefficient is recomputed and used -- so this is a Sonix
+// choice and a deliberate difference: it changes nothing about where the gains
+// settle, only how they get there. A cosine and not a straight line: the
+// corners where a straight glide starts and stops are a click of their own.
+static inline void transition_step(void) {
+	trans_t++;
+	pregain = pregain_from + (pregain_target - pregain_from) * ramp(trans_t - pregain_delay, glide_len);
+	mseb_pregain = mseb_from + (mseb_pregain_target - mseb_from) * ramp(trans_t - mseb_delay, glide_len);
+	if (trans_t >= trans_end) {
+		pregain = pregain_target;
+		mseb_pregain = mseb_pregain_target;
+		xfading = false;
 	}
 }
 
-// One pass through the chain: pass_buf holds `n` frames on the way in and on
-// the way out. The pre-gains advance one step per frame, before that frame.
-//
-// Both pre-gains at their targets is the usual case -- they move only for the
-// few milliseconds after a setting changes -- and then every frame of the pass
-// would get the same two values: the pass takes them as constants.
-static void chain_run_pass(double *buf, int n, int channels, double step) {
-	if (pregain == pregain_target && mseb_pregain == mseb_pregain_target) {
-		bool mseb = slots_any_active(0, MSEB_FILTERS);
+static void bank_pass(biquad_t *bank, const bool *active, double *buf, int n, int channels, bool steady) {
+	if (steady) {
+		bool mseb = bank_any_active(active, 0, MSEB_FILTERS);
 		gain_run_const(buf, n * channels, mseb_pregain, true);
-		slots_run_pass(buf, n, channels, 0, MSEB_FILTERS);
+		slots_run_pass(bank, active, buf, n, channels, 0, MSEB_FILTERS);
 		gain_run_const(buf, n * channels, pregain, !mseb);
-		slots_run_pass(buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
+		slots_run_pass(bank, active, buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
 		return;
 	}
-	for (int i = 0; i < n; i++) {
-		pregain_glide(step);
-		pass_mseb_gain[i] = mseb_pregain;
-		pass_gain[i] = pregain;
-	}
 	gain_run_pass(buf, n, channels, pass_mseb_gain);
-	slots_run_pass(buf, n, channels, 0, MSEB_FILTERS);
+	slots_run_pass(bank, active, buf, n, channels, 0, MSEB_FILTERS);
 	gain_run_pass(buf, n, channels, pass_gain);
-	slots_run_pass(buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
+	slots_run_pass(bank, active, buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
+}
+
+static double pass_fade[EQ_PASS_FRAMES];
+
+static void chain_run_pass(double *buf, int n, int channels) {
+	bool moving = trans_t < trans_end;
+	bool fading = moving && xfading;
+	if (moving) {
+		for (int i = 0; i < n; i++) {
+			transition_step();
+			pass_mseb_gain[i] = mseb_pregain;
+			pass_gain[i] = pregain;
+			pass_fade[i] = ramp(trans_t - xfade_start, xfade_len);
+		}
+	}
+	if (fading) {
+		memcpy(xfade_buf, buf, sizeof(double) * (size_t)(n * channels));
+		bank_pass(chain_prev, prev_active, xfade_buf, n, channels, !moving);
+	}
+	bank_pass(chain, chain_active, buf, n, channels, !moving);
+	if (fading) {
+		for (int i = 0; i < n; i++) {
+			double a = pass_fade[i];
+			for (int c = 0; c < channels; c++) {
+				int k = i * channels + c;
+				buf[k] = a * buf[k] + (1.0 - a) * xfade_buf[k];
+			}
+		}
+	}
 }
 
 static bool process_prepare(int frame_count, int channels, int sample_rate) {
@@ -2129,7 +2206,9 @@ static bool process_prepare(int frame_count, int channels, int sample_rate) {
 	if (channels > EQ_MAX_CHANNELS) {
 		return false; // only mono/stereo hardware here
 	}
-	if (built_version != settings_version || built_rate != sample_rate) {
+	// A new rate rebuilds at once; a new setting waits for the transition
+	// of the previous one to end.
+	if (built_rate != sample_rate || (built_version != settings_version && trans_t >= trans_end)) {
 		filters_rebuild(sample_rate);
 	}
 	// Switched on but with nothing to do: every band at 0 dB (a flat preset,
@@ -2140,7 +2219,7 @@ static bool process_prepare(int frame_count, int channels, int sample_rate) {
 	// for identical. Only once the gains have finished gliding, so a slider
 	// brought back to flat still lands smoothly.
 	if (!slots_any_active(0, CHAIN_SLOTS) && pregain == 1.0 && pregain_target == 1.0 && mseb_pregain == 1.0 &&
-		mseb_pregain_target == 1.0) {
+		mseb_pregain_target == 1.0 && trans_t >= trans_end) {
 		return false;
 	}
 	return true;
@@ -2162,8 +2241,8 @@ _Static_assert(FX_PASS_FRAMES == EQ_PASS_FRAMES, "dsp.c's passes must fit the ga
 bool eq_dsp_prepare(int channels, int sample_rate) { return process_prepare(1, channels, sample_rate); }
 
 void eq_dsp_run(double *buf, int n, int channels, int sample_rate) {
-	// Per-sample pregain step sized for a ~20 ms glide at this rate.
-	chain_run_pass(buf, n, channels, 1.0 / ((double)sample_rate * 0.02));
+	(void)sample_rate; // the glide and the cross-fade were sized at the rebuild
+	chain_run_pass(buf, n, channels);
 }
 
 // ---------------------------------------------------------------------------

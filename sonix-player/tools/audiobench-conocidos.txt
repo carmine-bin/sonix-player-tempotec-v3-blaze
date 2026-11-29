@@ -8,6 +8,5 @@
 # Valores de la línea base entre paréntesis; las metas están en el banco.
 
 A15.escalon         # fade: ya es rampa por muestra (antes saltos de 8 dB); la curva lineal da 0.065 dB por muestra cerca de −60 dB
-A16.clic            # coeficientes cambian de golpe: −47 dBFS sobre 8 kHz al mover una banda
 A17.recortes        # soundfield ancho 2.00 recorta en seco
 recortes.isp        # A19: un shelf de agudos +6 dB convierte picos entre muestras en recortes

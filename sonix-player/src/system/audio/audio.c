@@ -10,6 +10,7 @@
 #include "src/system/audio/usbaudio.h"
 #include "src/system/dsp/dsp.h"
 #include "src/system/dsp/downmix.h"
+#include "src/system/dsp/resample.h"
 #include "src/system/audio/decimate.h"
 #include "src/system/core/config.h"
 #include "src/system/device/power.h"
@@ -3503,6 +3504,34 @@ static void play_wav_file(const char *filepath) {
 // only mean more of them.
 #define DECIMATED_TURN_MS 24
 
+// The output buffer of the player's own rate converter (resample.h).
+// Playback thread only; grown, never shrunk.
+// Track frames a read takes, for `period` frames a write at `out_rate`: the
+// decimator takes `decim` per frame it gives, the converter `stage_rate /
+// out_rate`.
+static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate, int decim);
+static snd_pcm_uframes_t source_chunk(snd_pcm_uframes_t period, int out_rate, int decim, int stage_rate) {
+	snd_pcm_uframes_t chunk = decimated_chunk(period, out_rate, decim);
+	if (stage_rate != out_rate) {
+		chunk = (snd_pcm_uframes_t)((uint64_t)chunk * (uint64_t)stage_rate / (uint64_t)out_rate);
+	}
+	return chunk ? chunk : 1;
+}
+
+static int32_t *resample_scratch(size_t samples) {
+	static int32_t *data;
+	static size_t capacity;
+	if (samples > capacity) {
+		int32_t *grown = realloc(data, samples * sizeof(int32_t));
+		if (!grown) {
+			return NULL;
+		}
+		data = grown;
+		capacity = samples;
+	}
+	return data;
+}
+
 static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate, int decim) {
 	snd_pcm_uframes_t chunk = chunk_for(period, out_rate);
 	if (decim > 1) {
@@ -3512,6 +3541,17 @@ static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate,
 		}
 	}
 	return chunk * (snd_pcm_uframes_t)decim;
+}
+
+// Whether a stream at `rate` would have to be converted for the headphones:
+// Bluetooth out, their rate known and another one, and the setting that asks
+// them to follow the track off (see open_bluetooth_at_rate).
+static bool bluetooth_converts(int rate) {
+	if (!output_is_bluetooth() || config_get_int("bluetooth", "follow_track_rate", 0)) {
+		return false;
+	}
+	unsigned sink = bluetooth_sink_rate();
+	return sink > 0 && sink != (unsigned)rate;
 }
 
 static int bluetooth_decimation(int sample_rate, int channels, int out_bits, bool passthrough) {
@@ -3687,6 +3727,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	if (downmix_needed(src_channels)) {
 		out_bits = 32;
 	}
+	// Headphones at another rate than the track: the player converts (A5,
+	// below), in S32.
+	if (!passthrough && bluetooth_converts(sample_rate)) {
+		out_bits = 32;
+	}
 	if (usb_native_format != SND_PCM_FORMAT_UNKNOWN) {
 		out_bits = 32; // four bytes of DSD a channel a frame, whatever the speed
 	}
@@ -3709,6 +3754,26 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		fprintf(stderr, "audio: the %d Hz track is decimated by %d to %d Hz before the effects, for the headphones\n",
 				sample_rate, decim_factor, out_rate);
 	}
+	// Then to the headphones' own rate, when it is still not theirs: by the
+	// player's converter (resample.h, A5) rather than by the plug in front of
+	// bluealsa, which draws a straight line between samples (its images reach
+	// -20 dBFS on a 19 kHz tone). The PCM opens at their rate, so the plug has
+	// nothing left to convert. Before the effects, like the decimator: the
+	// chain runs at the rate that is heard.
+	resampler_t *converter = NULL;
+	if (!passthrough && out_bits == 32 && channels <= 2 && bluetooth_converts(out_rate)) {
+		int sink = (int)bluetooth_sink_rate();
+		converter = resample_open(channels, out_rate, sink);
+		if (converter) {
+			fprintf(stderr, "audio: %d Hz converted to the headphones' %d Hz before the effects (%d taps, %d phases)\n",
+					out_rate, sink, resample_taps(converter), resample_phases(converter));
+			out_rate = sink;
+		} else {
+			fprintf(stderr, "audio: no converter for %d -> %d Hz; alsa's plug converts\n", out_rate, sink);
+		}
+	}
+	// What the decimator hands on, which is what the converter takes.
+	int stage_rate = converter ? sample_rate / decim_factor : out_rate;
 
 	pthread_mutex_lock(&audio_mutex);
 	progress_total_secs = (double)total_frames / sample_rate;
@@ -3781,9 +3846,12 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// DSD, it is noise.
 		fprintf(stderr, "Audio: S32 open failed, falling back to 16-bit\n");
 		out_bits = 16;
-		// The decimator is S32 only.
+		// The decimator and the converter are S32 only.
 		decim_factor = 1;
+		resample_close(converter);
+		converter = NULL;
 		out_rate = sample_rate;
+		stage_rate = out_rate;
 		pcm_handle = open_pcm_device(channels, sample_rate, out_bits, &period_size);
 	}
 	if (!pcm_handle && passthrough) {
@@ -3813,9 +3881,16 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	int frame_bytes = channels * (out_bits / 8);
 	long paused_at_ms = 0; // when the current pause began (device power-down clock)
 	// In the track's frames: one chunk decimated is one chunk at the device.
-	snd_pcm_uframes_t chunk_frames = decimated_chunk(period_size, out_rate, decim_factor);
+	snd_pcm_uframes_t chunk_frames = source_chunk(period_size, out_rate, decim_factor, stage_rate);
 	// Big enough for a chunk as read, before a downmix narrows it in place.
 	size_t read_frame_bytes = (size_t)src_channels * (size_t)(out_bits / 8);
+	// ...and for what the converter makes of one, which going up is more.
+	if (converter) {
+		size_t made = (size_t)resample_max_out(converter, (int)(chunk_frames / (snd_pcm_uframes_t)decim_factor));
+		if (made > chunk_frames) {
+			read_frame_bytes = read_frame_bytes * made / chunk_frames + read_frame_bytes;
+		}
+	}
 	void *buffer = malloc(chunk_frames * read_frame_bytes);
 	if (!buffer) {
 		fprintf(stderr, "Audio: Out of memory for period buffer\n");
@@ -3954,6 +4029,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			if (decim_factor > 1) {
 				decimate_reset(&decim);
 			}
+			resample_reset(converter);
 
 			// And the starvation flag recorded before the seek: it belonged to
 			// the old position (growfile_seek already clears it; this is the
@@ -3984,6 +4060,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 			if (entering) {
 				int64_t rewind_bytes = pause_stop_stream(pcm_handle, frame_bytes) * decim_factor;
+				if (converter) {
+					rewind_bytes = rewind_bytes * stage_rate / out_rate / frame_bytes * frame_bytes;
+				}
 				if (rewind_bytes > 0) {
 					// The frames still queued were never heard: put the decoder
 					// back over them so resuming carries on from where the
@@ -3995,6 +4074,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						if (decim_factor > 1) {
 							decimate_reset(&decim);
 						}
+						resample_reset(converter);
 						bytes_played = (int64_t)(resume_frame * frame_bytes);
 						pthread_mutex_lock(&audio_mutex);
 						progress_floor_secs = progress_current_secs; // the bar stays put
@@ -4080,7 +4160,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						pthread_mutex_unlock(&audio_mutex);
 						break;
 					}
-					snd_pcm_uframes_t new_chunk = decimated_chunk(new_period, out_rate, decim_factor);
+					snd_pcm_uframes_t new_chunk = source_chunk(new_period, out_rate, decim_factor, stage_rate);
 					if (new_chunk > chunk_frames) {
 						void *bigger = realloc(buffer, new_chunk * read_frame_bytes);
 						if (!bigger) {
@@ -4162,7 +4242,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// chain to bring down before anything clips them (A6). Not through
 			// the decimator, which takes S32 -- and never needed for them: they
 			// stop at 48 kHz. Not while stretched either: the stretcher is S32.
-			float *floats = !stretching && decoder_has_float(dec) && !passthrough && decim_factor == 1
+			float *floats = !stretching && decoder_has_float(dec) && !passthrough && decim_factor == 1 && !converter
 								? float_scratch((size_t)chunk_frames * (size_t)src_channels)
 								: NULL;
 			if (stretching) {
@@ -4187,6 +4267,18 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				if (frames_read == 0) {
 					// Too few frames for one output frame; the delay lines
 					// hold them.
+					bytes_played += (int64_t)input_frames * frame_bytes;
+					continue;
+				}
+			}
+			if (frames_read != 0 && converter) {
+				int32_t *made = resample_scratch(
+					(size_t)resample_max_out(converter, (int)frames_read) * (size_t)channels);
+				if (made) {
+					frames_read = (uint64_t)resample_s32(converter, (int32_t *)buffer, (int)frames_read, made);
+					memcpy(buffer, made, (size_t)frames_read * (size_t)frame_bytes);
+				}
+				if (frames_read == 0) {
 					bytes_played += (int64_t)input_frames * frame_bytes;
 					continue;
 				}
@@ -4236,7 +4328,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// Either way, do not trickle onwards: stop and refill, like any
 		// streaming app. (What the read already produced is still played below:
 		// the gap starts after the last good sample.)
-		uint64_t read_count = decim_factor > 1 ? input_frames : frames_read;
+		uint64_t read_count = (decim_factor > 1 || converter) ? input_frames : frames_read;
 		if (decoder_is_growing(dec) && (read_count < chunk_frames || decoder_take_starved(dec))) {
 			rebuffer_after_short_read(dec, sample_rate, (uint64_t)(bytes_played / frame_bytes));
 			if (frames_read == 0) {
@@ -4495,6 +4587,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	requeue_free(&requeue);
 	free(buffer);
 	speed_close(stretch);
+	resample_close(converter);
 	decoder_close(dec);
 }
 

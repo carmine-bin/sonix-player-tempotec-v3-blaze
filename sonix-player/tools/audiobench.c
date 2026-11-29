@@ -35,6 +35,7 @@
 #include "src/system/dsp/dsp.h"
 #include "src/system/dsp/downmix.h"
 #include "src/system/audio/speed.h"
+#include "src/system/dsp/resample.h"
 #include "src/system/core/config.h"
 #include "src/system/decode/dsd.h"
 #include "src/system/library/metadata.h"
@@ -1054,6 +1055,73 @@ static void test_speed(void) {
 }
 
 // ---------------------------------------------------------------------------
+// A5 / A11: sample-rate conversion
+// ---------------------------------------------------------------------------
+
+// What alsa's plug does by default: a straight line between the two input
+// samples either side of each output instant. For comparison only.
+static long linear_convert(const int32_t *in, long frames, int in_rate, int out_rate, int32_t *out) {
+	long n = (long)((double)frames * out_rate / in_rate) - 2;
+	for (long j = 0; j < n; j++) {
+		double t = (double)j * in_rate / out_rate;
+		long i = (long)t;
+		double f = t - i;
+		for (int c = 0; c < 2; c++) {
+			out[j * 2 + c] = (int32_t)((1 - f) * in[i * 2 + c] + f * in[(i + 1) * 2 + c]);
+		}
+	}
+	return n;
+}
+
+static void resample_case(int in_rate, int out_rate, double hz, double *gain_dev, double *resid_db, double *linear_db) {
+	long frames = in_rate;
+	sig_t s = {.kind = SIG_SINE, .hz = hz, .dbfs = -6};
+	int32_t *in = must(sizeof(int32_t) * 2 * frames);
+	sig_fill_s32(&s, in, frames, 2, in_rate, 0);
+	resampler_t *r = resample_open(2, in_rate, out_rate);
+	int32_t *o = must(sizeof(int32_t) * 2 * (size_t)resample_max_out(r, (int)frames) + 64);
+	long got = 0;
+	for (long done = 0; done < frames; done += 1000) {
+		int n = (int)(frames - done < 1000 ? frames - done : 1000);
+		got += resample_s32(r, in + done * 2, n, o + got * 2);
+	}
+	resample_close(r);
+	double *y = must(sizeof(double) * (size_t)got);
+	chan_s32(o, got, 2, 0, y);
+	fit_t f = fit_sine(y, got / 4, got, hz, out_rate);
+	*gain_dev = fabs(db(f.amp / sig_amplitude(-6)));
+	*resid_db = db(f.resid);
+	long ln = linear_convert(in, frames, in_rate, out_rate, o);
+	double *z = must(sizeof(double) * (size_t)ln);
+	chan_s32(o, ln, 2, 0, z);
+	*linear_db = db(fit_sine(z, ln / 4, ln, hz, out_rate).resid);
+	free(in), free(o), free(y), free(z);
+}
+
+static void test_resample(void) {
+	out("\nA5 / A11 — conversión de frecuencia propia (seno −6 dBFS; residuo = imágenes, alias y ruido)\n");
+	const int pairs[2][2] = {{44100, 48000}, {48000, 44100}};
+	const double tones[2] = {1000, 19000};
+	double worst_gain = 0, worst_resid = -400;
+	for (int p = 0; p < 2; p++) {
+		resampler_t *r = resample_open(2, pairs[p][0], pairs[p][1]);
+		out("    %d -> %d Hz (%d fases, %d coeficientes por salida):\n", pairs[p][0], pairs[p][1], resample_phases(r),
+			resample_taps(r));
+		resample_close(r);
+		for (int t = 0; t < 2; t++) {
+			double g, res, lin;
+			resample_case(pairs[p][0], pairs[p][1], tones[t], &g, &res, &lin);
+			out("      %5.0f Hz: ganancia ±%.4f dB, residuo %.1f dBFS (interpolación lineal de ALSA: %.1f dBFS)\n",
+				tones[t], g, res, lin);
+			worst_gain = fmax(worst_gain, g);
+			worst_resid = fmax(worst_resid, res);
+		}
+	}
+	check("A5.plano", "desvío de la ganancia a 1 y 19 kHz", worst_gain, "dB", 0.01, true);
+	check("A5.residuo", "residuo de la conversión (imágenes, alias, ruido)", worst_resid, "dBFS", -100, true);
+}
+
+// ---------------------------------------------------------------------------
 // A13: external sources through the same chain
 // ---------------------------------------------------------------------------
 
@@ -1499,6 +1567,7 @@ int main(int argc, char **argv) {
 	test_float_decode();
 	test_downmix();
 	test_speed();
+	test_resample();
 	test_external();
 	test_clipping();
 	test_eq_click();

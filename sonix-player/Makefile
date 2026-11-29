@@ -480,10 +480,11 @@ test:
 # The audio bench (tools/audiobench.c): the real effects code, through the
 # entry points audio.c calls, measured against fixed targets, with today's
 # known failures in tools/audiobench-conocidos.txt.
-AUDIOBENCH_SRCS = src/system/dsp/dsp.c src/system/dsp/downmix.c src/system/audio/speed.c src/system/audio/eq.c \
+AUDIOBENCH_SRCS = src/system/dsp/dsp.c src/system/dsp/downmix.c src/system/dsp/resample.c src/system/audio/speed.c \
+				  src/system/audio/eq.c \
 				  src/system/audio/replaygain.c \
 				  src/system/core/config.c src/system/decode/dsd.c
-AUDIOBENCH_HDRS = tools/audiobench_signals.h src/system/dsp/dsp.h src/system/dsp/downmix.h src/system/audio/speed.h src/system/audio/effects.h \
+AUDIOBENCH_HDRS = tools/audiobench_signals.h src/system/dsp/dsp.h src/system/dsp/downmix.h src/system/dsp/resample.h src/system/audio/speed.h src/system/audio/effects.h \
 				  src/system/audio/eq.h src/system/audio/replaygain.h
 
 $(TEST_DIR)/audiobench: tools/audiobench.c $(AUDIOBENCH_HDRS) $(AUDIOBENCH_SRCS)

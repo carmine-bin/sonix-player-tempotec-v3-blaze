@@ -34,6 +34,7 @@
 #include "src/system/audio/replaygain.h"
 #include "src/system/dsp/dsp.h"
 #include "src/system/dsp/downmix.h"
+#include "src/system/audio/speed.h"
 #include "src/system/core/config.h"
 #include "src/system/decode/dsd.h"
 #include "src/system/library/metadata.h"
@@ -916,6 +917,143 @@ static void test_downmix(void) {
 }
 
 // ---------------------------------------------------------------------------
+// A18: the speed on a 24-bit track
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	const int32_t *src;
+	long frames, at;
+} feed_t;
+
+static int feed_s32(void *user, int32_t *dst, int frames) {
+	feed_t *f = user;
+	long left = f->frames - f->at;
+	int n = frames < left ? frames : (int)left;
+	memcpy(dst, f->src + f->at * 2, sizeof(int32_t) * 2 * (size_t)n);
+	f->at += n;
+	return n;
+}
+
+typedef struct {
+	const int16_t *src;
+	long frames, at;
+} feed16_t;
+
+static int feed_s16(void *user, short *dst, int frames) {
+	feed16_t *f = user;
+	long left = f->frames - f->at;
+	int n = frames < left ? frames : (int)left;
+	memcpy(dst, f->src + f->at * 2, sizeof(int16_t) * 2 * (size_t)n);
+	f->at += n;
+	return n;
+}
+
+// The 16-bit entry, which audiobooks (AAC, 16-bit) go through: untouched at
+// 1.0, the same pitch at 1.5 after the engine moved to 32 bits.
+static void test_speed16(int rate) {
+	long frames = 4L * rate;
+	sig_t s = {.kind = SIG_SINE, .hz = 1000, .dbfs = -6};
+	int16_t *in = must(sizeof(int16_t) * 2 * frames);
+	int16_t *o = must(sizeof(int16_t) * 2 * frames);
+	double *y = must(sizeof(double) * frames);
+	sig_fill_s16(&s, in, frames, 2, rate, 0);
+	speed_t *sp = speed_open(2, rate);
+	feed16_t f = {in, frames, 0};
+	long got = 0;
+	uint64_t took;
+	while (got < frames) {
+		int n = speed_pull(sp, o + got * 2, 4096, feed_s16, &f, &took);
+		if (n <= 0) {
+			break;
+		}
+		got += n;
+	}
+	check("A18.bitperfect16", "a velocidad 1.0, por la entrada de 16 bits, muestras distintas a la entrada",
+		  (double)(got == frames ? (memcmp(in, o, sizeof(int16_t) * 2 * (size_t)frames) != 0) : frames), "", 0, true);
+	speed_set_factor(sp, 1.5);
+	speed_reset(sp);
+	f.at = 0;
+	got = 0;
+	while (1) {
+		int n = speed_pull(sp, o + got * 2, 4096, feed_s16, &f, &took);
+		if (n <= 0) {
+			break;
+		}
+		got += n;
+	}
+	speed_close(sp);
+	chan_s16(o, got, 2, 0, y);
+	double best_hz = 0, best_amp = 0;
+	for (double hz = 990; hz <= 1010; hz += 0.25) {
+		double amp = fit_sine(y, got / 10, got - got / 10, hz, rate).amp;
+		if (amp > best_amp) {
+			best_amp = amp, best_hz = hz;
+		}
+	}
+	out("    16 bits a 1.5x: tono en %.2f Hz\n", best_hz);
+	check("A18.tono16", "desvío del tono a 1.5x en 16 bits", fabs(best_hz - 1000.0), "Hz", 1.0, true);
+	free(in), free(o), free(y);
+}
+
+static void test_speed(void) {
+	out("\nA18 — cambio de velocidad en una pista de 24 bits (seno 1 kHz, 48 kHz)\n");
+	int rate = 48000;
+	long frames = 4L * rate;
+	sig_t s = {.kind = SIG_SINE, .hz = 1000, .dbfs = -6};
+	int32_t *in = must(sizeof(int32_t) * 2 * frames);
+	int32_t *o = must(sizeof(int32_t) * 2 * frames);
+	double *y = must(sizeof(double) * frames);
+	sig_fill_s32(&s, in, frames, 2, rate, 0);
+
+	// At 1.0: the frames as they came.
+	speed_t *sp = speed_open(2, rate);
+	feed_t f = {in, frames, 0};
+	long got = 0;
+	uint64_t took;
+	while (got < frames) {
+		int n = speed_pull_s32(sp, o + got * 2, 4096, feed_s32, &f, &took);
+		if (n <= 0) {
+			break;
+		}
+		got += n;
+	}
+	check("A18.bitperfect", "a velocidad 1.0, por la entrada de 32 bits, muestras distintas a la entrada",
+		  (double)(got == frames ? (memcmp(in, o, sizeof(int32_t) * 2 * (size_t)frames) != 0) : frames), "", 0, true);
+	speed_close(sp);
+
+	// At 1.5: shorter, the same pitch.
+	sp = speed_open(2, rate);
+	speed_set_factor(sp, 1.5);
+	f.at = 0;
+	got = 0;
+	uint64_t consumed = 0;
+	while (1) {
+		int n = speed_pull_s32(sp, o + got * 2, 4096, feed_s32, &f, &took);
+		consumed += took;
+		if (n <= 0) {
+			break;
+		}
+		got += n;
+	}
+	speed_close(sp);
+	chan_s32(o, got, 2, 0, y);
+	// The pitch: the frequency that fits best, searched around 1 kHz.
+	double best_hz = 0, best_amp = 0;
+	for (double hz = 990; hz <= 1010; hz += 0.25) {
+		double amp = fit_sine(y, got / 10, got - got / 10, hz, rate).amp;
+		if (amp > best_amp) {
+			best_amp = amp, best_hz = hz;
+		}
+	}
+	double ratio = (double)consumed / (double)got;
+	out("    a 1.5x: %ld frames de entrada dieron %ld (%.3fx), tono en %.2f Hz\n", (long)consumed, got, ratio, best_hz);
+	check("A18.tono", "desvío del tono a 1.5x en 24 bits", fabs(best_hz - 1000.0), "Hz", 1.0, true);
+	check("A18.factor", "desvío del factor de velocidad a 1.5x", fabs(ratio - 1.5), "", 0.02, true);
+	free(in), free(o), free(y);
+	test_speed16(44100);
+}
+
+// ---------------------------------------------------------------------------
 // A13: external sources through the same chain
 // ---------------------------------------------------------------------------
 
@@ -1360,6 +1498,7 @@ int main(int argc, char **argv) {
 	test_replaygain_levels();
 	test_float_decode();
 	test_downmix();
+	test_speed();
 	test_external();
 	test_clipping();
 	test_eq_click();

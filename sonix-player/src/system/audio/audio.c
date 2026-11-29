@@ -622,6 +622,11 @@ static int decoder_fill(void *user, short *dst, int frames) {
 	decoder_fill_t *ctx = user;
 	return (int)decoder_read_pcm_frames_s16(ctx->dec, (uint64_t)frames, dst);
 }
+
+static int decoder_fill_s32(void *user, int32_t *dst, int frames) {
+	decoder_fill_t *ctx = user;
+	return (int)decoder_read_pcm_frames_s32(ctx->dec, (uint64_t)frames, dst);
+}
 static double progress_total_secs = 0.0;
 
 static int stream_sample_rate = 0;
@@ -3666,16 +3671,15 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// except on the USB-C port, where the volume is taken off the samples
 	// (swvolume.c): 50-60 dB off a 16-bit word leaves a handful of bits and
 	// audible distortion at low volume, so the port gets S32 there too.
-	// shortcut: not while stretched (the stretcher is 16-bit only); a speed
-	// change in mid-track on the port applies from the next track.
 	//
 	// And a 16-bit track the effects or ReplayGain will change goes out at 32
 	// bits too: what they make of it has more than 16 bits in it, and taking
-	// it back to 16 throws the difference away as noise. Same exception for
-	// the stretcher. An effect switched on in mid-track applies from the next
-	// one; until then the 16-bit exit is dithered (dsp.h).
+	// it back to 16 throws the difference away as noise. An effect switched on
+	// in mid-track applies from the next one; until then the 16-bit exit is
+	// dithered (dsp.h). The stretcher works at either depth (A18), so the
+	// speed has no say in this any more.
 	int out_bits = source_bits > 16 ? 32 : 16;
-	if (playback_speed == 1.0 && (usbaudio_active() || dsp_output_bits(source_bits, true) == 32)) {
+	if (usbaudio_active() || dsp_output_bits(source_bits, true) == 32) {
 		out_bits = 32;
 	}
 	// A downmix has more than 16 bits in it too, and the stretcher is stereo
@@ -3848,11 +3852,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	int route_check = 0;
 	int track_route = alsa_output_key(); // the output auto_set_output just applied
 
-	// The time stretcher. Only on the 16-bit path: what it is for is
-	// audiobooks, which are AAC and so always 16-bit, and a hi-res FLAC has no
-	// business being played at 1.5x. NULL simply means the feature is not
-	// available and playback runs at 1.0.
-	speed_t *stretch = (out_bits == 16 && !downmix_needed(src_channels)) ? speed_open(channels, sample_rate) : NULL;
+	// The time stretcher, at either depth (A18: up to 1.3.0.7 only the 16-bit
+	// path had it, and a hi-res track ignored the speed). Not for DoP, whose
+	// frames are not audio, nor for multichannel, read wider than it plays.
+	// NULL simply means the feature is not available and playback runs at 1.0.
+	speed_t *stretch = (!passthrough && !downmix_needed(src_channels)) ? speed_open(channels, sample_rate) : NULL;
 	decoder_fill_t fill_ctx = {dec};
 	health_t health;
 	health_start(&health);
@@ -4148,14 +4152,24 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		playback_follow(pcm_handle);
 		health_mark(&health);
 		if (out_bits == 32) {
+			pthread_mutex_lock(&audio_mutex);
+			double want_speed = playback_speed;
+			pthread_mutex_unlock(&audio_mutex);
+			// Through the stretcher while the speed is not 1.0, and until it has
+			// handed back what it held after the speed came back to 1.0.
+			bool stretching = stretch && (want_speed != 1.0 || speed_holding(stretch));
 			// MP3 and Vorbis as floats, peaks over full scale and all, for the
 			// chain to bring down before anything clips them (A6). Not through
 			// the decimator, which takes S32 -- and never needed for them: they
-			// stop at 48 kHz.
-			float *floats = decoder_has_float(dec) && !passthrough && decim_factor == 1
+			// stop at 48 kHz. Not while stretched either: the stretcher is S32.
+			float *floats = !stretching && decoder_has_float(dec) && !passthrough && decim_factor == 1
 								? float_scratch((size_t)chunk_frames * (size_t)src_channels)
 								: NULL;
-			if (floats) {
+			if (stretching) {
+				speed_set_factor(stretch, want_speed);
+				frames_read = (uint64_t)speed_pull_s32(stretch, (int32_t *)buffer, (int)chunk_frames, decoder_fill_s32,
+													   &fill_ctx, &input_frames);
+			} else if (floats) {
 				frames_read = decoder_read_pcm_frames_f32(dec, chunk_frames, floats);
 				downmix_f32(floats, (int)frames_read, src_channels);
 			} else {
@@ -4164,7 +4178,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					downmix_s32((int32_t *)buffer, (int)frames_read, src_channels);
 				}
 			}
-			input_frames = frames_read;
+			if (!stretching) {
+				input_frames = frames_read;
+			}
 			health_lap(&health, STAGE_READ);
 			if (frames_read != 0 && decim_factor > 1) {
 				frames_read = (uint64_t)decimate_s32(&decim, (int32_t *)buffer, (int)frames_read);

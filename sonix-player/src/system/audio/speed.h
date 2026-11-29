@@ -23,8 +23,10 @@
 
 typedef struct speed speed_t;
 
-// 16-bit interleaved, 1 or 2 channels. NULL if the rate or channel count is
-// out of range or memory ran out.
+// 1 or 2 channels, fed through either entry below: 16-bit or 32-bit
+// (left-justified) interleaved frames, one engine in 32 bits (A18: it used to
+// be 16-bit only, so a hi-res track ignored the speed). NULL if the rate or
+// channel count is out of range or memory ran out.
 speed_t *speed_open(int channels, int sample_rate);
 void speed_close(speed_t *s);
 
@@ -46,5 +48,14 @@ void speed_reset(speed_t *s);
 // is not the same as the number returned.
 int speed_pull(speed_t *s, short *out, int want, int (*fill)(void *user, short *dst, int frames), void *user,
 			   uint64_t *input_frames);
+
+// The same for 32-bit frames: S32, a 24-bit source in the top 24 bits.
+int speed_pull_s32(speed_t *s, int32_t *out, int want, int (*fill)(void *user, int32_t *dst, int frames), void *user,
+				   uint64_t *input_frames);
+
+// Whether frames are held -- output not yet handed out, or input read ahead.
+// While they are, every read has to go through speed_pull*, even at 1.0, or
+// what is held would be skipped.
+bool speed_holding(const speed_t *s);
 
 #endif /* SPEED_H */

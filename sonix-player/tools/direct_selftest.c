@@ -6,13 +6,14 @@
 // that each effect still reports its own switch as on. Direct off again, and
 // the block must be changed once more.
 //
-//   gcc -O2 -Wall -I. tools/direct_selftest.c src/system/audio/eq.c src/system/audio/replaygain.c
-//     src/system/core/config.c -lpthread -lm -o /tmp/direct_selftest   (one line)
+//   gcc -O2 -Wall -I. tools/direct_selftest.c src/system/dsp/dsp.c src/system/audio/eq.c
+//     src/system/audio/replaygain.c src/system/core/config.c -lpthread -lm -o /tmp/direct_selftest   (one line)
 //   /tmp/direct_selftest [dir]      (dir defaults to $TMPDIR or /tmp)
 
 #include "src/system/audio/eq.h"
 #include "src/system/audio/replaygain.h"
 #include "src/system/core/config.h"
+#include "src/system/dsp/dsp.h"
 #include "src/system/library/metadata.h"
 
 #include <assert.h>
@@ -28,25 +29,17 @@
 static int16_t src16[FRAMES * 2], buf16[FRAMES * 2];
 static int32_t src32[FRAMES * 2], buf32[FRAMES * 2];
 
-// The whole chain in the order audio.c runs it.
+// The whole chain as audio.c runs it: src/system/dsp/dsp.c, with ReplayGain.
+static const dsp_block_t BLOCK = {.rate = RATE, .channels = 2, .replaygain = true, .fade_from = 1.0, .fade_to = 1.0};
+
 static void chain16(void) {
 	memcpy(buf16, src16, sizeof(buf16));
-	replaygain_process(buf16, FRAMES, 2);
-	eq_process(buf16, FRAMES, 2, RATE);
-	soundfield_process(buf16, FRAMES, 2);
-	crossfeed_process(buf16, FRAMES, 2, RATE);
-	mono_process(buf16, FRAMES, 2);
-	balance_process(buf16, FRAMES, 2);
+	dsp_process_s16(buf16, FRAMES, &BLOCK);
 }
 
 static void chain32(void) {
 	memcpy(buf32, src32, sizeof(buf32));
-	replaygain_process_s32(buf32, FRAMES, 2);
-	eq_process_s32(buf32, FRAMES, 2, RATE);
-	soundfield_process_s32(buf32, FRAMES, 2);
-	crossfeed_process_s32(buf32, FRAMES, 2, RATE);
-	mono_process_s32(buf32, FRAMES, 2);
-	balance_process_s32(buf32, FRAMES, 2);
+	dsp_process_s32(buf32, FRAMES, &BLOCK);
 }
 
 static bool same16(void) { return memcmp(buf16, src16, sizeof(buf16)) == 0; }

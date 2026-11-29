@@ -46,9 +46,8 @@ bool replaygain_active(void);
 void replaygain_set_bypass(bool on);
 double replaygain_current_db(void);
 
-// In place on interleaved PCM, audio thread only. A no-op when off or when the
-// track carries no usable tag.
-void replaygain_process(short *frames, int frame_count, int channels);
-void replaygain_process_s32(int32_t *frames, int frame_count, int channels);
+// The gain to multiply the samples by, 1.0 when nothing is applied (off, no
+// usable tag, or Direct). Read by src/system/dsp/dsp.c on the audio thread.
+double replaygain_gain(void);
 
 #endif /* REPLAYGAIN_H */

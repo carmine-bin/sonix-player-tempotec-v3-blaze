@@ -18,6 +18,7 @@
 // the interface thread at each track change -- a single aligned int, and the
 // worst a torn read could do is apply the previous track's gain to one block.
 static volatile int gain_q15 = 32768;
+static volatile double gain_factor = 1.0; // the same gain, as dsp.c multiplies by it
 static volatile int active;
 static volatile int bypass; // Direct (eq.h): the correction is known and not applied
 static volatile double current_db;
@@ -39,6 +40,7 @@ void replaygain_load(const song_metadata_t *meta) {
 	replaygain_mode_t mode = replaygain_mode();
 
 	gain_q15 = 32768;
+	gain_factor = 1.0;
 	active = 0;
 	current_db = 0;
 
@@ -99,6 +101,7 @@ void replaygain_load(const song_metadata_t *meta) {
 	}
 
 	gain_q15 = q;
+	gain_factor = factor;
 	current_db = db;
 	active = (q != 32768);
 
@@ -110,41 +113,9 @@ bool replaygain_active(void) { return active != 0 && !bypass; }
 void replaygain_set_bypass(bool on) { bypass = on ? 1 : 0; }
 double replaygain_current_db(void) { return current_db; }
 
-void replaygain_process(short *frames, int frame_count, int channels) {
-	int g = gain_q15;
-	if (!active || bypass || g == 32768 || frame_count <= 0 || channels <= 0 || !frames) {
-		return;
+double replaygain_gain(void) {
+	if (!active || bypass) {
+		return 1.0;
 	}
-
-	int samples = frame_count * channels;
-	for (int i = 0; i < samples; i++) {
-		// The product can exceed 16 bits when the gain is above unity. The peak
-		// check above makes that rare, not impossible: a tag can lie about its
-		// own peak.
-		int v = (frames[i] * g) >> 15;
-		if (v > 32767) {
-			v = 32767;
-		} else if (v < -32768) {
-			v = -32768;
-		}
-		frames[i] = (short)v;
-	}
-}
-
-void replaygain_process_s32(int32_t *frames, int frame_count, int channels) {
-	int64_t g = gain_q15;
-	if (!active || bypass || g == 32768 || frame_count <= 0 || channels <= 0 || !frames) {
-		return;
-	}
-
-	int samples = frame_count * channels;
-	for (int i = 0; i < samples; i++) {
-		int64_t v = ((int64_t)frames[i] * g) >> 15;
-		if (v > INT32_MAX) {
-			v = INT32_MAX;
-		} else if (v < INT32_MIN) {
-			v = INT32_MIN;
-		}
-		frames[i] = (int32_t)v;
-	}
+	return gain_factor;
 }

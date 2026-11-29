@@ -5,11 +5,10 @@
 #include "src/system/decode/decode.h"
 #include "src/system/decode/growfile.h"
 #include "src/system/decode/sndfile.h"
-#include "src/system/audio/replaygain.h"
 #include "src/system/audio/speed.h"
 #include "src/system/audio/swvolume.h"
 #include "src/system/audio/usbaudio.h"
-#include "src/system/audio/eq.h"
+#include "src/system/dsp/dsp.h"
 #include "src/system/audio/decimate.h"
 #include "src/system/core/config.h"
 #include "src/system/device/power.h"
@@ -228,9 +227,14 @@ static const void *s24_from_s32(s24_scratch_t *scratch, const void *buf, size_t 
 		scratch->data = grown;
 		scratch->capacity = samples;
 	}
+	// Rounded to the nearest 24-bit step, not shifted: a shift truncates, which
+	// is half a step of offset and a floor 6 dB higher (-143 dBFS instead of
+	// -149) on whatever the effects made. A source of 24 bits or fewer has a
+	// zero low byte and comes out exactly as the shift gave it.
 	const int32_t *in = buf;
 	for (size_t i = 0; i < samples; i++) {
-		scratch->data[i] = in[i] >> 8;
+		int64_t v = ((int64_t)in[i] + 128) >> 8;
+		scratch->data[i] = v > 8388607 ? 8388607 : (int32_t)v;
 	}
 	return scratch->data;
 }
@@ -534,72 +538,12 @@ bool audio_output_is_bluetooth(void) { return output_is_bluetooth(); }
 // would cross-fade them, so this is the honest version of the effect -- the
 // last seconds of a track ramp down to silence and the first seconds of the
 // next ramp up from it. Back to back, that is what a listener hears as a
-// cross-fade.
-//
-// The gain is Q10 fixed point (1024 = unity): plain integer multiplies on the
-// sample, no floating point anywhere near the per-sample path.
+// cross-fade. The gain and the ramp are src/system/dsp/dsp.c's; each block
+// hands it the position of its first frame and of the one after its last.
 // ---------------------------------------------------------------------------
 
-static volatile bool fade_enabled;
-static volatile int fade_secs = 3;
+void audio_set_fade(bool enabled, int seconds) { dsp_fade_set(enabled, seconds); }
 
-void audio_set_fade(bool enabled, int seconds) {
-	if (seconds < 1) {
-		seconds = 1;
-	}
-	if (seconds > 12) {
-		seconds = 12;
-	}
-	fade_enabled = enabled;
-	fade_secs = seconds;
-	fprintf(stderr, "audio: fade %s (%d s)\n", enabled ? "on" : "off", seconds);
-}
-
-// 0..1024 for a position in the track. Unity everywhere but the two ends.
-static int fade_gain_q10(double pos_secs, double total_secs) {
-	if (!fade_enabled) {
-		return 1024;
-	}
-
-	double span = (double)fade_secs;
-	int gain = 1024;
-
-	if (pos_secs < span) {
-		int in_gain = (int)((pos_secs / span) * 1024.0);
-		gain = in_gain < gain ? in_gain : gain;
-	}
-	if (total_secs > span * 2 && pos_secs > total_secs - span) {
-		double left = total_secs - pos_secs;
-		int out_gain = left > 0 ? (int)((left / span) * 1024.0) : 0;
-		gain = out_gain < gain ? out_gain : gain;
-	}
-
-	if (gain < 0) {
-		gain = 0;
-	}
-	if (gain > 1024) {
-		gain = 1024;
-	}
-	return gain;
-}
-
-static void fade_apply_s16(short *samples, int count, int gain) {
-	if (gain >= 1024) {
-		return;
-	}
-	for (int i = 0; i < count; i++) {
-		samples[i] = (short)(((int)samples[i] * gain) >> 10);
-	}
-}
-
-static void fade_apply_s32(int32_t *samples, int count, int gain) {
-	if (gain >= 1024) {
-		return;
-	}
-	for (int i = 0; i < count; i++) {
-		samples[i] = (int32_t)(((int64_t)samples[i] * gain) >> 10);
-	}
-}
 static bool stop_thread = false;
 
 static double seek_target_secs = -1.0;
@@ -817,13 +761,29 @@ static int parse_wav(const char *filepath, wav_info_t *info, FILE **file_out) {
 static void wav_convert(const wav_info_t *info, const unsigned char *in, void *out, size_t frames) {
 	size_t n = frames * (size_t)info->channels;
 	switch (info->sample) {
-	case WAV_PCM_U8: {
-		int16_t *o = out;
-		for (size_t i = 0; i < n; i++) {
-			o[i] = (int16_t)(((int)in[i] - 128) * 256);
+	case WAV_PCM_U8:
+		if (info->out_bits == 32) {
+			int32_t *o = out;
+			for (size_t i = 0; i < n; i++) {
+				o[i] = ((int32_t)in[i] - 128) * 16777216;
+			}
+		} else {
+			int16_t *o = out;
+			for (size_t i = 0; i < n; i++) {
+				o[i] = (int16_t)(((int)in[i] - 128) * 256);
+			}
 		}
 		break;
-	}
+	case WAV_PCM_S16:
+		// Only reached for a 32-bit output (wav_needs_conversion): the samples
+		// left-justified, the way a 16-bit FLAC reaches the S32 path.
+		if (info->out_bits == 32) {
+			int32_t *o = out;
+			for (size_t i = 0; i < n; i++, in += 2) {
+				o[i] = (int32_t)(int16_t)((uint16_t)in[0] | (uint16_t)in[1] << 8) * 65536;
+			}
+		}
+		break;
 	case WAV_PCM_S24: {
 		// Left-justified, as a 24-bit FLAC arrives: the low byte is zero.
 		int32_t *o = out;
@@ -851,14 +811,13 @@ static void wav_convert(const wav_info_t *info, const unsigned char *in, void *o
 		}
 		break;
 	}
-	case WAV_PCM_S16:
 	case WAV_PCM_S32:
 		break;
 	}
 }
 
 static bool wav_needs_conversion(const wav_info_t *info) {
-	return info->sample != WAV_PCM_S16 && info->sample != WAV_PCM_S32;
+	return !(info->sample == WAV_PCM_S16 && info->out_bits == 16) && info->sample != WAV_PCM_S32;
 }
 
 // When non-zero, the next open_pcm_device() sizes the buffer to this many
@@ -2989,6 +2948,26 @@ static void seek_flush(snd_pcm_t *pcm, bool already_dropped) {
 	snd_pcm_prepare(pcm);
 }
 
+// What a decoded block asks of the chain: its rate and channels, the track's
+// ReplayGain, and the fade's gain at its first frame and past its last. The
+// position is in the track's own frames (`bytes_played` counts `frame_bytes`
+// per source frame, and `input_frames` is what this block consumed of it, which
+// the stretcher and the decimator make different from what it holds).
+static dsp_block_t decoded_block(int rate, int channels, uint64_t total_frames, int sample_rate, int64_t bytes_played,
+								 uint64_t input_frames, int frame_bytes) {
+	double total_secs = (double)total_frames / sample_rate;
+	double from = (double)(bytes_played / frame_bytes) / sample_rate;
+	double to = from + (double)input_frames / sample_rate;
+	dsp_block_t fx = {
+		.rate = rate,
+		.channels = channels,
+		.replaygain = true,
+		.fade_from = dsp_fade_gain(from, total_secs),
+		.fade_to = dsp_fade_gain(to, total_secs),
+	};
+	return fx;
+}
+
 static void play_wav_file(const char *filepath) {
 	FILE *f = NULL;
 	wav_info_t info;
@@ -3006,6 +2985,12 @@ static void play_wav_file(const char *filepath) {
 		playback_status = AUDIO_STATUS_STOPPED;
 		pthread_mutex_unlock(&audio_mutex);
 		return;
+	}
+
+	// A 16-bit file the effects will change goes out at 32 bits, as the decoded
+	// path does: the effects' result has more than 16 bits in it.
+	if (info.out_bits == 16 && dsp_output_bits(16, true) == 32) {
+		info.out_bits = 32;
 	}
 
 	// Progress, seeks and pauses count bytes of the file, not of what reaches the device.
@@ -3325,24 +3310,20 @@ static void play_wav_file(const char *filepath) {
 				wav_convert(&info, raw, buffer, (size_t)frames_read);
 			}
 			health_lap(&health, STAGE_READ);
+			// The effects and the fade, from this block's place in the file.
+			double total_secs = (double)info.data_size / bytes_per_sec;
+			dsp_block_t fx = {
+				.rate = info.sample_rate,
+				.channels = info.channels,
+				.replaygain = true,
+				.fade_from = dsp_fade_gain((double)bytes_played / bytes_per_sec, total_secs),
+				.fade_to = dsp_fade_gain((double)(bytes_played + (int64_t)read_bytes) / bytes_per_sec, total_secs),
+			};
 			if (info.out_bits == 16) {
-				replaygain_process((short *)buffer, frames_read, info.channels);
-				eq_process((short *)buffer, frames_read, info.channels, info.sample_rate);
-				// Soundfield last, on the finished stereo pair -- the stock
-				// module sits at the end of the chain too, taking whatever the
-				// tone shaping left it and widening that.
-				soundfield_process((short *)buffer, frames_read, info.channels);
-				crossfeed_process((short *)buffer, frames_read, info.channels, info.sample_rate);
-				mono_process((short *)buffer, frames_read, info.channels);
-				balance_process((short *)buffer, frames_read, info.channels);
+				dsp_process_s16((int16_t *)buffer, frames_read, &fx);
 				levelmeter_feed_s16((short *)buffer, frames_read, info.channels, info.sample_rate);
 			} else {
-				replaygain_process_s32((int32_t *)buffer, frames_read, info.channels);
-				eq_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
-				soundfield_process_s32((int32_t *)buffer, frames_read, info.channels);
-				crossfeed_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
-				mono_process_s32((int32_t *)buffer, frames_read, info.channels);
-				balance_process_s32((int32_t *)buffer, frames_read, info.channels);
+				dsp_process_s32((int32_t *)buffer, frames_read, &fx);
 				levelmeter_feed_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
 			}
 		}
@@ -3382,15 +3363,6 @@ static void play_wav_file(const char *filepath) {
 		}
 
 		snd_pcm_uframes_t frames_to_write = (snd_pcm_uframes_t)frames_read;
-		if (fade_enabled) {
-			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, (double)info.data_size / bytes_per_sec);
-			int samples = (int)frames_to_write * info.channels;
-			if (info.out_bits == 32) {
-				fade_apply_s32((int32_t *)buffer, samples, gain);
-			} else {
-				fade_apply_s16((short *)buffer, samples, gain);
-			}
-		}
 
 		// The volume, when it is this side of the cable and not in a register:
 		// a device on the USB-C port with no control of its own. A no-op, one
@@ -3649,7 +3621,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// New track, clean start: the crossfeed delay line still holds half a
 	// millisecond of the previous one, which would be audible over a quiet
 	// opening.
-	crossfeed_reset();
+	dsp_reset();
 
 	// DoP: the frames are DSD bits with a marker byte the DAC watches for, not
 	// audio. Nothing in the chain may touch them -- see decoder_passthrough().
@@ -3664,7 +3636,16 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// audible distortion at low volume, so the port gets S32 there too.
 	// shortcut: not while stretched (the stretcher is 16-bit only); a speed
 	// change in mid-track on the port applies from the next track.
-	int out_bits = (source_bits > 16 || (usbaudio_active() && playback_speed == 1.0)) ? 32 : 16;
+	//
+	// And a 16-bit track the effects or ReplayGain will change goes out at 32
+	// bits too: what they make of it has more than 16 bits in it, and taking
+	// it back to 16 throws the difference away as noise. Same exception for
+	// the stretcher. An effect switched on in mid-track applies from the next
+	// one; until then the 16-bit exit is dithered (dsp.h).
+	int out_bits = source_bits > 16 ? 32 : 16;
+	if (playback_speed == 1.0 && (usbaudio_active() || dsp_output_bits(source_bits, true) == 32)) {
+		out_bits = 32;
+	}
 	if (usb_native_format != SND_PCM_FORMAT_UNKNOWN) {
 		out_bits = 32; // four bytes of DSD a channel a frame, whatever the speed
 	}
@@ -3926,7 +3907,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// Same for the crossfeed delay line: it holds half a millisecond of
 			// the point just left, which without this is heard crossing from
 			// one ear to the other.
-			crossfeed_reset();
+			dsp_reset();
 			if (decim_factor > 1) {
 				decimate_reset(&decim);
 			}
@@ -4141,18 +4122,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				}
 			}
 			if (frames_read != 0 && !passthrough) {
-				// ReplayGain first: it is a correction to the source level, so
-				// everything after it works on the level the listener will
-				// actually hear.
-				replaygain_process_s32((int32_t *)buffer, (int)frames_read, channels);
-				eq_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
-				soundfield_process_s32((int32_t *)buffer, (int)frames_read, channels);
-				// Crossfeed after soundfield and before balance: one widens the
-				// image, this pulls it back inside the head, and balance stays
-				// the last word on what reaches each ear.
-				crossfeed_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
-				mono_process_s32((int32_t *)buffer, (int)frames_read, channels);
-				balance_process_s32((int32_t *)buffer, (int)frames_read, channels);
+				// ReplayGain first, the effects, then the fade -- dsp.h has the order.
+				dsp_block_t fx = decoded_block(out_rate, channels, total_frames, sample_rate, bytes_played,
+											   input_frames, frame_bytes);
+				dsp_process_s32((int32_t *)buffer, (int)frames_read, &fx);
 				levelmeter_feed_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
 			}
 		} else {
@@ -4170,18 +4143,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			}
 			health_lap(&health, STAGE_READ);
 			if (frames_read != 0) {
-				replaygain_process((short *)buffer, (int)frames_read, channels);
-				// The graphic EQ, in place on the decoded block. A no-op when off.
-				eq_process((short *)buffer, (int)frames_read, channels, sample_rate);
-				// ...then the stereo width, at the end of the chain.
-				soundfield_process((short *)buffer, (int)frames_read, channels);
-				// Crossfeed right after: what soundfield widened, this pulls
-				// back inside the head.
-				crossfeed_process((short *)buffer, (int)frames_read, channels, sample_rate);
-				// Last in the chain, after everything that could have changed
-				// the level: the balance is about what reaches each ear.
-				mono_process((short *)buffer, (int)frames_read, channels);
-				balance_process((short *)buffer, (int)frames_read, channels);
+				dsp_block_t fx = decoded_block(sample_rate, channels, total_frames, sample_rate, bytes_played,
+											   input_frames, frame_bytes);
+				dsp_process_s16((int16_t *)buffer, (int)frames_read, &fx);
 				levelmeter_feed_s16((short *)buffer, (int)frames_read, channels, sample_rate);
 			}
 		}
@@ -4279,17 +4243,6 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						filepath, (double)reached / sample_rate, (double)declared / sample_rate);
 			}
 			break;
-		}
-
-		// The fade is a gain, so it is one more thing a DoP stream cannot have.
-		if (fade_enabled && !passthrough) {
-			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, (double)total_frames / sample_rate);
-			int samples = (int)frames_read * channels;
-			if (out_bits == 32) {
-				fade_apply_s32((int32_t *)buffer, samples, gain);
-			} else {
-				fade_apply_s16((short *)buffer, samples, gain);
-			}
 		}
 
 		// What is already queued first, at the volume as it is now; then this
@@ -5234,6 +5187,7 @@ static bool idle_amp_off(long paused_ms) {
 static int external_rate;
 static int external_channels;
 static int external_bits;
+static volatile bool external_fx; // audio_external_effects()
 static int external_buffer_ms;
 static int external_route = -1;			// alsa_output_key() at the open
 static char external_device[160];		// the ALSA name at the open
@@ -5323,6 +5277,7 @@ bool audio_external_begin_latency(int sample_rate, int channels, int bits, int b
 	// has to ask for exactly the same stream. The buffer among them, because
 	// the emulator's short one is the whole of how it keeps time.
 	external_wanted = false;
+	external_fx = false;
 	external_rate = sample_rate;
 	external_channels = channels;
 	external_bits = bits;
@@ -5455,30 +5410,70 @@ static bool external_wait_room(long *last_progress_ms) {
 	return true;
 }
 
-// Under external_lock. The software volume on a copy of the frames, in the
-// format the source opened with: the caller's buffer is const, and may be
-// handed in again. NULL when the copy cannot be grown.
-static s24_scratch_t external_vol;
-static const void *external_scaled(const void *frames, int count) {
+void audio_external_effects(bool on) {
+	if (on && !external_fx) {
+		dsp_reset(); // nothing of an earlier stream in the crossfeed line
+	}
+	external_fx = on;
+}
+
+// Under external_lock. The effects and the software volume, on a copy of the
+// frames in the format the source opened with: the caller's buffer is const,
+// and may be handed in again. The frames as they came when neither applies;
+// NULL when the copy cannot be grown.
+static s24_scratch_t external_copy;
+static const void *external_processed(const void *frames, int count) {
+	dsp_block_t fx = {
+		.rate = external_rate,
+		.channels = external_channels,
+		.replaygain = false,
+		.fade_from = 1.0,
+		.fade_to = 1.0,
+	};
+	bool effects = external_fx && dsp_alters(&fx);
+	// The volume, under the decode loop's rule: a device on the USB-C port
+	// with no control of its own. Without it a receiver plays at full scale.
+	// No DoP check: the USB DAC mode, the one source that sends DSD, has the
+	// port as a gadget, where no USB-C device can be in circuit.
+	bool volume = swvolume_active();
+	if (!effects && !volume) {
+		return frames;
+	}
+
 	size_t samples = (size_t)count * (size_t)external_channels;
-	if (samples > external_vol.capacity) {
+	if (samples > external_copy.capacity) {
 		// Four bytes a sample, which also holds S16 and S24_3LE.
-		int32_t *grown = realloc(external_vol.data, samples * sizeof(int32_t));
+		int32_t *grown = realloc(external_copy.data, samples * sizeof(int32_t));
 		if (!grown) {
 			return NULL;
 		}
-		external_vol.data = grown;
-		external_vol.capacity = samples;
+		external_copy.data = grown;
+		external_copy.capacity = samples;
 	}
-	memcpy(external_vol.data, frames, (size_t)count * (size_t)external_frame_bytes);
+	memcpy(external_copy.data, frames, (size_t)count * (size_t)external_frame_bytes);
 	if (external_bits == 16) {
-		swvolume_apply_s16((short *)external_vol.data, (int)samples);
+		if (effects) {
+			dsp_process_s16((int16_t *)external_copy.data, count, &fx);
+		}
+		if (volume) {
+			swvolume_apply_s16((short *)external_copy.data, (int)samples);
+		}
 	} else if (external_bits == 24) {
-		swvolume_apply_s24_3le((unsigned char *)external_vol.data, (int)samples);
+		if (effects) {
+			dsp_process_s24_3le((unsigned char *)external_copy.data, count, &fx);
+		}
+		if (volume) {
+			swvolume_apply_s24_3le((unsigned char *)external_copy.data, (int)samples);
+		}
 	} else {
-		swvolume_apply_s32(external_vol.data, (int)samples);
+		if (effects) {
+			dsp_process_s32(external_copy.data, count, &fx);
+		}
+		if (volume) {
+			swvolume_apply_s32(external_copy.data, (int)samples);
+		}
 	}
-	return external_vol.data;
+	return external_copy.data;
 }
 
 int audio_external_write(const void *frames, int count) {
@@ -5497,16 +5492,10 @@ int audio_external_write(const void *frames, int count) {
 		return 0;
 	}
 
-	// The volume, under the decode loop's rule: a device on the USB-C port
-	// with no control of its own. Without it a receiver plays at full scale.
-	// No DoP check: the USB DAC mode, the one source that sends DSD, has the
-	// port as a gadget, where no USB-C device can be in circuit.
-	if (swvolume_active()) {
-		frames = external_scaled(frames, count);
-		if (!frames) {
-			pthread_mutex_unlock(&external_lock);
-			return 0; // silence, not the stream at full scale
-		}
+	frames = external_processed(frames, count);
+	if (!frames) {
+		pthread_mutex_unlock(&external_lock);
+		return 0; // silence, not the stream at full scale
 	}
 
 	int written = 0;
@@ -5571,6 +5560,7 @@ void audio_external_end(void) {
 		external_pcm = NULL;
 		pcm_device_open = false;
 		external_yielding = false;
+		external_fx = false;
 		external_route = -1;
 		external_device[0] = '\0';
 		printf("audio: external source finished; device handed back (%u underruns)\n", external_underruns);

@@ -655,6 +655,7 @@ static void *play_worker(void *unused) {
 				continue; // the socket carries on being drained regardless
 			}
 			device_open = true;
+			audio_external_effects(true);
 			state_set_connected(true);
 		}
 

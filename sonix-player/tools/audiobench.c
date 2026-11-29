@@ -1,9 +1,9 @@
 // Audio bench: measures the real processing code on the PC.
 //
-// Builds eq.c, replaygain.c and dsd.c as they are, plus the fade lines of
-// audio.c (make bench copies them out into build_test/fade_extract.c, so what
-// is measured is the code that ships, not a copy of it), feeds them the test
-// signals of audiobench_signals.h and holds every result to a fixed target:
+// Builds src/system/dsp/dsp.c with the effects behind it (eq.c, replaygain.c)
+// and dsd.c as they are -- the code that ships, through the same entry points
+// audio.c calls -- feeds them the test signals of audiobench_signals.h and
+// holds every result to a fixed target:
 //
 //   bit-perfect   every effect off, flat, or behind Direct: output identical
 //                 to the input, bit for bit
@@ -32,6 +32,7 @@
 
 #include "src/system/audio/eq.h"
 #include "src/system/audio/replaygain.h"
+#include "src/system/dsp/dsp.h"
 #include "src/system/core/config.h"
 #include "src/system/decode/dsd.h"
 #include "src/system/library/metadata.h"
@@ -45,10 +46,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-// audio.c's fade, verbatim: fade_enabled, audio_set_fade, fade_gain_q10,
-// fade_apply_s16 and fade_apply_s32.
-#include "build_test/fade_extract.c"
 
 // audio.c hands the chain blocks of one output period: 4096 frames at 44.1 kHz.
 #define BLOCK 4096
@@ -110,32 +107,38 @@ static void check(const char *id, const char *what, double value, const char *un
 }
 
 // ---------------------------------------------------------------------------
-// The chain, in the order audio.c runs it, one output period at a time
+// The chain as audio.c calls it, one output period at a time
 // ---------------------------------------------------------------------------
 
+static dsp_block_t block_of(int rate, int ch) {
+	dsp_block_t b = {.rate = rate, .channels = ch, .replaygain = true, .fade_from = 1.0, .fade_to = 1.0};
+	return b;
+}
+
 static void run_s16(int16_t *buf, long frames, int ch, int rate) {
+	dsp_block_t b = block_of(rate, ch);
 	for (long done = 0; done < frames; done += BLOCK) {
 		int n = (int)(frames - done < BLOCK ? frames - done : BLOCK);
-		short *p = buf + done * ch;
-		replaygain_process(p, n, ch);
-		eq_process(p, n, ch, rate);
-		soundfield_process(p, n, ch);
-		crossfeed_process(p, n, ch, rate);
-		mono_process(p, n, ch);
-		balance_process(p, n, ch);
+		dsp_process_s16(buf + done * ch, n, &b);
 	}
 }
 
 static void run_s32(int32_t *buf, long frames, int ch, int rate) {
+	dsp_block_t b = block_of(rate, ch);
 	for (long done = 0; done < frames; done += BLOCK) {
 		int n = (int)(frames - done < BLOCK ? frames - done : BLOCK);
-		int32_t *p = buf + done * ch;
-		replaygain_process_s32(p, n, ch);
-		eq_process_s32(p, n, ch, rate);
-		soundfield_process_s32(p, n, ch);
-		crossfeed_process_s32(p, n, ch, rate);
-		mono_process_s32(p, n, ch);
-		balance_process_s32(p, n, ch);
+		dsp_process_s32(buf + done * ch, n, &b);
+	}
+}
+
+// An external source (receiver, USB DAC mode, AirPlay, radio) in S24_3LE:
+// no ReplayGain, as audio_external_write() asks.
+static void run_s24_3le(unsigned char *buf, long frames, int ch, int rate) {
+	dsp_block_t b = block_of(rate, ch);
+	b.replaygain = false;
+	for (long done = 0; done < frames; done += BLOCK) {
+		int n = (int)(frames - done < BLOCK ? frames - done : BLOCK);
+		dsp_process_s24_3le(buf + done * ch * 3, n, &b);
 	}
 }
 
@@ -160,7 +163,8 @@ static void neutral(void) {
 	balance_set_enabled(false);
 	replaygain_set_mode(REPLAYGAIN_OFF);
 	replaygain_load(NULL);
-	audio_set_fade(false, 3);
+	dsp_fade_set(false, 3);
+	dsp_reset();
 }
 
 static void peq_one(int index, int type, int freq, int gain_tenths, int q_cent) {
@@ -468,29 +472,99 @@ static void test_eq_noise(void) {
 	out("    (piso de la señal de entrada de 24 bits: %.1f dBFS)\n", floor_db);
 }
 
-// A2: a 16-bit track with an effect on goes back out at 16 bits, undithered.
+// A2: a 16-bit track with an effect on. It goes out at the depth
+// dsp_output_bits() picks for it, as audio.c opens it; the noise the effect
+// adds on that path is what counts.
 static void test_16bit_requant(void) {
-	out("\nA2 — pista de 16 bits con efectos: ruido que agrega la ruta de 16 bits (44.1 kHz)\n");
+	out("\nA2 — pista de 16 bits con efectos, por la ruta que elige dsp_output_bits (44.1 kHz)\n");
 	int rate = 44100;
 	long frames = rate;
 	sig_t s = {.kind = SIG_SINE, .hz = 997, .dbfs = -20};
-	int16_t *b = must(sizeof(int16_t) * 2 * frames);
+	int16_t *a = must(sizeof(int16_t) * 2 * frames);
+	int32_t *w = must(sizeof(int32_t) * 2 * frames);
+	double *x = must(sizeof(double) * frames);
 	double *y = must(sizeof(double) * frames);
-	sig_fill_s16(&s, b, frames, 2, rate, 0);
-	chan_s16(b, frames, 2, 0, y);
-	fit_t in = fit_sine(y, frames / 4, frames, 997, rate);
+	sig_fill_s16(&s, a, frames, 2, rate, 0);
+	chan_s16(a, frames, 2, 0, x);
 	neutral();
 	case_shelf105();
-	run_s16(b, frames, 2, rate);
-	chan_s16(b, frames, 2, 0, y);
-	fit_t o = fit_sine(y, frames / 4, frames, 997, rate);
-	double g = o.amp / in.amp;
-	double added = sqrt(fmax(o.resid * o.resid - g * g * in.resid * in.resid, 0));
-	out("    entrada: residuo %.1f dBFS; salida: residuo %.1f dBFS, ganancia %+.2f dB\n", db(in.resid), db(o.resid),
-		db(g));
+	int bits = dsp_output_bits(16, true);
+	if (bits == 32) {
+		// What the decoder hands the 32-bit path for a 16-bit source.
+		for (long i = 0; i < 2 * frames; i++) {
+			w[i] = (int32_t)a[i] * 65536;
+		}
+		run_s32(w, frames, 2, rate);
+		chan_s32(w, frames, 2, 0, y);
+	} else {
+		run_s16(a, frames, 2, rate);
+		chan_s16(a, frames, 2, 0, y);
+	}
+	// The reference: the same 16-bit input through the same shelf in double,
+	// scaled by the chain's own level (its headroom), fitted at the tone. What
+	// is left is only what the path added -- the input's own quantisation
+	// noise, shaped by the shelf, is in both and cancels.
+	dbq_t ref = rbj(R_LOWSHELF, 105, 6.0, 0.70, rate);
+	double *r = must(sizeof(double) * frames);
+	for (long i = 0; i < frames; i++) {
+		r[i] = dbq_run(&ref, x[i]);
+	}
+	double k = fit_sine(y, frames / 4, frames, 997, rate).amp / fit_sine(r, frames / 4, frames, 997, rate).amp;
+	double sum = 0;
+	for (long i = frames / 4; i < frames; i++) {
+		double e = y[i] - k * r[i];
+		sum += e * e;
+	}
+	double added = sqrt(sum / (double)(frames - frames / 4));
+
+	// For comparison, the same through the 16-bit exit (dithered), which is
+	// where a track stays when an effect is switched on in mid-track.
+	sig_fill_s16(&s, a, frames, 2, rate, 0);
+	neutral();
+	case_shelf105();
+	run_s16(a, frames, 2, rate);
+	chan_s16(a, frames, 2, 0, y);
+	sum = 0;
+	for (long i = frames / 4; i < frames; i++) {
+		double e = y[i] - k * r[i];
+		sum += e * e;
+	}
+	out("    sale a %d bits; nivel de la cadena %+.2f dB; por la salida de 16 bits serían %.1f dBFS\n", bits, db(k),
+		db(sqrt(sum / (double)(frames - frames / 4))));
 	check("A2.ruido16", "ruido agregado a una pista de 16 bits por PEQ shelf 105 Hz +6 dB", db(added), "dBFS", -130,
 		  true);
-	free(b), free(y);
+	free(x), free(r);
+
+	// An effect switched on in mid-track: the track stays at 16 bits until the
+	// next one, and the 16-bit exit has to be dithered -- a steady floor, not
+	// distortion that follows the music. Measured as the strongest harmonic of
+	// a quiet tone over the noise.
+	// The tone itself carries TPDF dither, so whatever harmonics come out were
+	// made on the way, not brought in by a source rounded to 16 bits.
+	sig_t q = {.kind = SIG_SINE, .hz = 1000, .dbfs = -60};
+	for (long i = 0; i < frames; i++) {
+		double d = ((double)(sig_mix((uint64_t)i * 2 + 7) >> 11) - (double)(sig_mix((uint64_t)i * 2 + 8) >> 11)) /
+				   9007199254740992.0;
+		a[2 * i] = a[2 * i + 1] = sig_to_s16(sig_value(&q, 0, i, rate) + d / 32768.0);
+	}
+	chan_s16(a, frames, 2, 0, y);
+	double brought = -400;
+	for (int h = 2; h <= 9; h++) {
+		brought = fmax(brought, db(fit_sine(y, frames / 4, frames, 1000.0 * h, rate).amp));
+	}
+	neutral();
+	case_shelf105();
+	run_s16(a, frames, 2, rate);
+	chan_s16(a, frames, 2, 0, y);
+	double worst = -400;
+	for (int h = 2; h <= 9; h++) {
+		worst = fmax(worst, db(fit_sine(y, frames / 4, frames, 1000.0 * h, rate).amp));
+	}
+	out("    salida de 16 bits, seno de 1 kHz a −60 dBFS: armónico más fuerte %.1f dBFS (en la entrada: %.1f)\n", worst,
+		brought);
+	check("A2.armonicos16", "armónico más fuerte de un seno a −60 dBFS por la salida de 16 bits", worst, "dBFS", -120,
+		  true);
+	free(a), free(w), free(y);
 }
 
 // ---------------------------------------------------------------------------
@@ -583,17 +657,21 @@ static void test_dc(void) {
 	dc = (fit_sine(y, 0, frames, 997, rate).dc - dc_in) * FS16;
 	check("A3.dc.balance16", "balance 6 dB a la izquierda, canal derecho", fabs(dc), "LSB", 0.05, true);
 
-	// The fade, as audio.c applies it: one gain per period, from the position.
+	// The fade, as audio.c asks for it: the gain at each period's first frame
+	// and past its last, ramped in between.
 	neutral();
-	audio_set_fade(true, 3);
+	dsp_fade_set(true, 3);
 	memcpy(b, a, sizeof(int16_t) * 2 * frames);
 	double bias = 0;
 	for (long done = 0; done < frames; done += BLOCK) {
 		int n = (int)(frames - done < BLOCK ? frames - done : BLOCK);
-		int gain = fade_gain_q10((double)done / rate, 60.0);
-		fade_apply_s16(b + done * 2, n * 2, gain);
-		for (long i = done * 2; i < (done + n) * 2; i++) {
-			bias += b[i] - a[i] * gain / 1024.0;
+		dsp_block_t fx = block_of(rate, 2);
+		fx.fade_from = dsp_fade_gain((double)done / rate, 60.0);
+		fx.fade_to = dsp_fade_gain((double)(done + n) / rate, 60.0);
+		dsp_process_s16(b + done * 2, n, &fx);
+		for (long i = done; i < done + n; i++) {
+			double g = fx.fade_from + (fx.fade_to - fx.fade_from) * (double)(i - done) / n;
+			bias += (b[i * 2] - a[i * 2] * g) + (b[i * 2 + 1] - a[i * 2 + 1] * g);
 		}
 	}
 	check("A3.dc.fade16", "fade de entrada de 3 s", fabs(bias / (2.0 * frames)), "LSB", 0.05, true);
@@ -605,34 +683,44 @@ static void test_dc(void) {
 // ---------------------------------------------------------------------------
 
 static void test_fade_steps(void) {
-	out("\nA15 — escalones del fade (3 s, 44.1 kHz, un periodo de %d frames)\n", BLOCK);
+	out("\nA15 — escalones del fade (3 s, 44.1 kHz, periodos de %d frames), medidos muestra a muestra\n", BLOCK);
 	int rate = 44100;
 	double total = 60.0;
-	audio_set_fade(true, 3);
-	// The gain audio.c holds over each period, in to the start and out to the end.
-	double worst = 0;
-	int prev = -1;
-	double where = 0;
+	// A steady level at half of full scale, so the output over the input is the
+	// gain each sample got.
+	long span = (long)(3.5 * rate);
+	int32_t *b = must(sizeof(int32_t) * 2 * span);
+	double worst = 0, where = 0;
 	for (int pass = 0; pass < 2; pass++) {
-		double from = pass == 0 ? 0.0 : total - 3.5;
-		prev = -1;
-		for (long f = (long)(from * rate); f < (long)((from + 3.5) * rate); f += BLOCK) {
-			int g = fade_gain_q10((double)f / rate, total);
-			// Only where the music is still loud enough to hear the step: over
-			// -60 dB.
-			if (prev > 0 && g > 0 && prev >= 1 && fmin(prev, g) / 1024.0 > 0.001) {
-				double step = fabs(db((double)g / prev));
+		long start = pass == 0 ? 0 : (long)((total - 3.5) * rate);
+		for (long i = 0; i < 2 * span; i++) {
+			b[i] = 1 << 30;
+		}
+		neutral();
+		dsp_fade_set(true, 3);
+		for (long done = 0; done < span; done += BLOCK) {
+			int n = (int)(span - done < BLOCK ? span - done : BLOCK);
+			dsp_block_t fx = block_of(rate, 2);
+			fx.fade_from = dsp_fade_gain((double)(start + done) / rate, total);
+			fx.fade_to = dsp_fade_gain((double)(start + done + n) / rate, total);
+			dsp_process_s32(b + done * 2, n, &fx);
+		}
+		for (long i = 1; i < span; i++) {
+			double g0 = b[(i - 1) * 2] / (double)(1 << 30), g1 = b[i * 2] / (double)(1 << 30);
+			// Only where the music is still loud enough to hear a step: over -60 dB.
+			if (fmin(g0, g1) > 0.001) {
+				double step = fabs(db(g1 / g0));
 				if (step > worst) {
 					worst = step;
-					where = (double)f / rate;
+					where = (double)(start + i) / rate;
 				}
 			}
-			prev = g;
 		}
 	}
+	dsp_fade_set(false, 3);
+	free(b);
 	out("    mayor escalón a los %.2f s de la pista\n", where);
 	check("A15.escalon", "mayor salto de ganancia entre dos muestras seguidas", worst, "dB", 0.01, true);
-	audio_set_fade(false, 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -665,6 +753,49 @@ static void test_crossfeed_centre(void) {
 	out(" dB\n");
 	check("A9.centro", "variación del centro de 50 Hz a 20 kHz (máx − mín)", hi - lo, "dB", 1.0, true);
 	free(b), free(y);
+}
+
+// ---------------------------------------------------------------------------
+// A13: external sources through the same chain
+// ---------------------------------------------------------------------------
+
+static void test_external(void) {
+	out("\nA13 — fuentes externas (receptor, DAC USB, AirPlay, radio) en S24_3LE, 48 kHz\n");
+	int rate = 48000;
+	long frames = rate;
+	sig_t s = {.kind = SIG_SINE, .hz = 997, .dbfs = -1};
+	unsigned char *p = must(3 * 2 * (size_t)frames);
+	unsigned char *ref = must(3 * 2 * (size_t)frames);
+	double *y = must(sizeof(double) * frames);
+	for (long i = 0; i < frames; i++) {
+		for (int c = 0; c < 2; c++) {
+			int32_t v = sig_to_s24_in_32(sig_value(&s, c, i, rate)) / 256;
+			unsigned char *b = ref + (i * 2 + c) * 3;
+			b[0] = (unsigned char)v, b[1] = (unsigned char)(v >> 8), b[2] = (unsigned char)(v >> 16);
+		}
+	}
+
+	// ReplayGain belongs to a file's tags: an external stream never gets it.
+	neutral();
+	replaygain_track(-6.0, 0.5);
+	memcpy(p, ref, 3 * 2 * (size_t)frames);
+	run_s24_3le(p, frames, 2, rate);
+	check("bitperfect.externo", "fuente externa con ReplayGain cargado: intacta", (double)(memcmp(p, ref, 3 * 2 * frames) != 0),
+		  "bloques", 0, true);
+
+	// The parametric does apply, at the chain's precision.
+	neutral();
+	case_shelf105();
+	memcpy(p, ref, 3 * 2 * (size_t)frames);
+	run_s24_3le(p, frames, 2, rate);
+	for (long i = 0; i < frames; i++) {
+		const unsigned char *b = p + i * 2 * 3;
+		y[i] = (int32_t)((uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24) / FS32;
+	}
+	fit_t o = fit_sine(y, frames / 4, frames, 997, rate);
+	out("    PEQ shelf 105 Hz +6 dB: seno a %.2f dBFS, residuo %.1f dBFS\n", db(o.amp), db(o.resid));
+	check("A13.externo", "residuo de una fuente externa de 24 bits con PEQ", db(o.resid), "dBFS", -130, true);
+	free(p), free(ref), free(y);
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,7 +1143,6 @@ int main(int argc, char **argv) {
 	}
 	const char *dir = argc > 1 ? argv[1] : "build_test";
 	const char *known_path = argc > 2 ? argv[2] : "tools/audiobench-conocidos.txt";
-	(void)fade_apply_s32; // copied out with the rest of the fade; the 16-bit one is what has an offset to find
 
 	// The modules talk on stdout and stderr (ReplayGain, eq rebuilds, the fade
 	// switch); the report keeps the real stdout and the chatter goes to a log.
@@ -1032,7 +1162,7 @@ int main(int argc, char **argv) {
 	config_init(path);
 	eq_init();
 
-	out("Banco de audio — código real de eq.c, replaygain.c, dsd.c y el fade de audio.c\n");
+	out("Banco de audio — código real de dsp.c (con eq.c y replaygain.c) y dsd.c\n");
 	test_bitperfect();
 	test_eq_noise();
 	test_16bit_requant();
@@ -1040,6 +1170,7 @@ int main(int argc, char **argv) {
 	test_dc();
 	test_fade_steps();
 	test_crossfeed_centre();
+	test_external();
 	test_clipping();
 	test_eq_click();
 	test_dsd(dir);

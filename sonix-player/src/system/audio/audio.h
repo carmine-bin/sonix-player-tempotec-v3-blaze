@@ -252,4 +252,13 @@ bool audio_external_begin_yielding(int sample_rate, int channels, int bits, int 
 int audio_external_write(const void *frames, int count);
 void audio_external_end(void);
 
+// Whether what the external source writes goes through the effects
+// (src/system/dsp/dsp.h): the equalisers, MSEB, soundfield, crossfeed, mono,
+// balance -- never ReplayGain, which belongs to a file's tags. Off at every
+// begin; turned on by the sources that are music for the headphones (the USB
+// DAC mode, the Bluetooth receiver, AirPlay, the radio), and off again by the
+// USB DAC mode while its host sends DoP, which an effect would turn to noise.
+// Games, the metronome and anything else stay as they are.
+void audio_external_effects(bool on);
+
 #endif // AUDIO_H

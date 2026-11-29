@@ -830,7 +830,17 @@ static long clipped_s32(const int32_t *b, long samples) {
 	return n;
 }
 
-static void clip_case(const char *id, const char *what, sig_t s, void (*setup)(void)) {
+// The loudest sample, in dBFS.
+static double peak_s32(const int32_t *b, long samples) {
+	double m = 0;
+	for (long i = 0; i < samples; i++) {
+		m = fmax(m, fabs(b[i] / FS32));
+	}
+	return db(m);
+}
+
+// Returns the output's loudest sample in dBFS, after the first 50 ms.
+static double clip_case(const char *id, const char *what, sig_t s, void (*setup)(void)) {
 	int rate = 44100;
 	long frames = rate;
 	int32_t *b = must(sizeof(int32_t) * 2 * frames);
@@ -840,7 +850,9 @@ static void clip_case(const char *id, const char *what, sig_t s, void (*setup)(v
 	setup();
 	run_s32(b, frames, 2, rate);
 	check(id, what, (double)(clipped_s32(b, 2 * frames) - before), "muestras", 0, true);
+	double peak = peak_s32(b + 2 * (rate / 20), 2 * (frames - rate / 20));
 	free(b);
+	return peak;
 }
 
 static void clip_soundfield(void) {
@@ -870,12 +882,20 @@ static void test_clipping(void) {
 	clip_case("A17.recortes", "soundfield ancho 2.00, L 997 Hz y R 1499 Hz",
 			  (sig_t){.kind = SIG_SINE, .hz = 997, .dbfs = -0.1, .right = SIG_RIGHT_TONE, .right_hz = 1499},
 			  clip_soundfield);
-	clip_case("recortes.peq", "PEQ pico 1 kHz +12 dB con un seno de 1 kHz",
-			  (sig_t){.kind = SIG_SINE, .hz = 1000, .dbfs = -0.1}, clip_peq);
+	double peq_peak = clip_case("recortes.peq", "PEQ pico 1 kHz +12 dB con un seno de 1 kHz",
+								(sig_t){.kind = SIG_SINE, .hz = 1000, .dbfs = -0.1}, clip_peq);
+	// The equaliser's own guard keeps ordinary music under the soft limiter's
+	// knee (-0.5 dBFS): the limiter is a net for what the guard cannot see,
+	// not a part of the sound.
+	out("    PEQ +12 dB, seno a −0.1 dBFS: pico de salida %.2f dBFS\n", peq_peak);
+	check("limitador.intacto", "pico de un seno a −0.1 dBFS con PEQ +12 dB (bajo la rodilla, −0.5 dBFS)", peq_peak,
+		  "dBFS", -0.5, true);
 	clip_case("recortes.geq", "EQ gráfico 1 kHz +12 dB con un seno de 1 kHz",
 			  (sig_t){.kind = SIG_SINE, .hz = 1000, .dbfs = -0.1}, clip_geq);
-	clip_case("recortes.isp", "PEQ shelf agudos 8 kHz +6 dB, picos entre muestras",
-			  (sig_t){.kind = SIG_ISP, .dbfs = -0.1}, clip_isp);
+	double isp_peak = clip_case("recortes.isp", "PEQ shelf agudos 8 kHz +6 dB, picos entre muestras",
+								(sig_t){.kind = SIG_ISP, .dbfs = -0.1}, clip_isp);
+	out("    picos entre muestras con shelf +6 dB: el limitador deja el pico en %.2f dBFS\n",
+		isp_peak);
 	clip_case("recortes.mseb", "MSEB graves y aire +100, barrido", (sig_t){.kind = SIG_SWEEP, .dbfs = -0.1, .seconds = 1.0},
 			  clip_mseb);
 	clip_case("recortes.crossfeed", "crossfeed, L y R en contrafase",

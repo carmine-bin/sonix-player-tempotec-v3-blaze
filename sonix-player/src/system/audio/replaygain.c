@@ -85,10 +85,13 @@ void replaygain_load(const song_metadata_t *meta) {
 	double factor = pow(10.0, db / 20.0);
 
 	// The peak keeps the correction from clipping: a track measured at 0.95
-	// full scale takes about half a decibel before the loudest sample folds
-	// over, and the fold-over is more audible than the loudness difference.
-	if (peak > 0.0 && factor * peak > 1.0) {
-		factor = 1.0 / peak;
+	// full scale takes a few tenths of a decibel before its loudest sample
+	// reaches the ceiling, and going past it is more audible than the loudness
+	// difference. The ceiling is -0.5 dBFS, where the chain's soft limiter
+	// starts (src/system/dsp/dsp.c), so a corrected track never reaches it.
+	const double ceiling = 0.94406087628592339; // -0.5 dBFS
+	if (peak > 0.0 && factor * peak > ceiling) {
+		factor = ceiling / peak;
 		db = 20.0 * log10(factor);
 	}
 

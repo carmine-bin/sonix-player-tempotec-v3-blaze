@@ -2326,13 +2326,19 @@ void mono_dsp_run(double *buf, int n) {
 bool soundfield_dsp_active(int channels) { return sf_enabled && sf_width != 100 && channels == 2; }
 
 // Mid/side, as the stock module: L' = mid - width * side, R' = mid + width * side.
+//
+// Wider than 1.00 it can clip: L' = L (1 + w) / 2 + R (1 - w) / 2, so a sound
+// with its channels in opposite phase comes out w times louder. Over 1.00 the
+// output is divided by the width, which is exactly that worst case: -1.6 dB
+// at 1.20, -3.5 at 1.50, -6 at 2.00 (A17). Narrowing needs nothing.
 void soundfield_dsp_run(double *buf, int n) {
 	double w = sf_width / 100.0;
+	double g = w > 1.0 ? 1.0 / w : 1.0;
 	for (int i = 0; i < n; i++) {
 		double l = buf[2 * i], r = buf[2 * i + 1];
 		double mid = (l + r) * 0.5, side = (r - l) * 0.5 * w;
-		buf[2 * i] = mid - side;
-		buf[2 * i + 1] = mid + side;
+		buf[2 * i] = (mid - side) * g;
+		buf[2 * i + 1] = (mid + side) * g;
 	}
 }
 

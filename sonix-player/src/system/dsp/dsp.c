@@ -1,5 +1,6 @@
 #include "dsp.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include "src/system/audio/effects.h"
@@ -90,9 +91,30 @@ static void run_pass(const plan_t *p, const dsp_block_t *b, int n, int first, in
 	}
 }
 
+// The soft limiter at the end of the chain (A19): untouched up to -0.5 dBFS,
+// and from there a tanh knee that bends everything above towards full scale
+// without ever reaching it. Every effect is meant to stay under -0.5 dBFS on
+// its own -- the equalisers' clip guard, ReplayGain's peak ceiling, the
+// crossfeed's and soundfield's levels -- so ordinary music never gets here.
+// What does is what those guards cannot see: peaks between the samples of a
+// loud master that a treble boost turns into real samples over full scale
+// (the bench's test signal clipped half of them). Rounded off here instead of
+// cut flat at the clamp.
+#define LIMIT_KNEE 0.94406087628592339 // -0.5 dBFS
+
+static inline double soft_limit(double x) {
+	if (x > LIMIT_KNEE) {
+		return LIMIT_KNEE + (1.0 - LIMIT_KNEE) * tanh((x - LIMIT_KNEE) / (1.0 - LIMIT_KNEE));
+	}
+	if (x < -LIMIT_KNEE) {
+		return -LIMIT_KNEE - (1.0 - LIMIT_KNEE) * tanh((-x - LIMIT_KNEE) / (1.0 - LIMIT_KNEE));
+	}
+	return x;
+}
+
 // Rounded to the nearest step and clamped: the one reduction of the chain.
 static inline int32_t to_s32(double x) {
-	double v = x * 2147483648.0;
+	double v = soft_limit(x) * 2147483648.0;
 	if (v > 2147483647.0) {
 		v = 2147483647.0;
 	} else if (v < -2147483648.0) {
@@ -102,7 +124,7 @@ static inline int32_t to_s32(double x) {
 }
 
 static inline int32_t to_s24(double x) {
-	double v = x * 8388608.0;
+	double v = soft_limit(x) * 8388608.0;
 	if (v > 8388607.0) {
 		v = 8388607.0;
 	} else if (v < -8388608.0) {
@@ -131,7 +153,7 @@ static inline double dither(void) {
 }
 
 static inline int16_t to_s16(double x) {
-	double v = x * 32768.0 + dither();
+	double v = soft_limit(x) * 32768.0 + dither();
 	if (v > 32767.0) {
 		v = 32767.0;
 	} else if (v < -32768.0) {
@@ -224,21 +246,39 @@ void dsp_fade_set(bool enabled, int seconds) {
 
 bool dsp_fade_enabled(void) { return fade_on; }
 
-// Linear in amplitude, as it was; the shape of the curve is A15's.
+// The curve is even in decibels (A15): over the fade the level falls by the
+// same number of dB every second, 40 dB in all, and the last hundredth is
+// taken off in a straight line so it ends in silence rather than at -40 dB.
+// Halfway through a fade the music is at -20 dB. A straight line in amplitude,
+// as it was up to 1.3.0.7, sits at -6 dB halfway and drops the last 20 dB
+// in the final tenth of the fade.
+#define FADE_RANGE_DB 40.0
+
+static double fade_shape(double t) {
+	if (t <= 0.0) {
+		return 0.0;
+	}
+	if (t >= 1.0) {
+		return 1.0;
+	}
+	double floor = pow(10.0, -FADE_RANGE_DB / 20.0);
+	return (pow(10.0, FADE_RANGE_DB * (t - 1.0) / 20.0) - floor) / (1.0 - floor);
+}
+
 double dsp_fade_gain(double pos_secs, double total_secs) {
 	if (!fade_on) {
 		return 1.0;
 	}
 	double span = (double)fade_secs;
-	double gain = 1.0;
+	double t = 1.0; // how far out of the fade: 0 at silence, 1 at full level
 	if (pos_secs < span) {
 		double in = pos_secs > 0 ? pos_secs / span : 0.0;
-		gain = in < gain ? in : gain;
+		t = in < t ? in : t;
 	}
 	if (total_secs > span * 2 && pos_secs > total_secs - span) {
 		double left = total_secs - pos_secs;
 		double out = left > 0 ? left / span : 0.0;
-		gain = out < gain ? out : gain;
+		t = out < t ? out : t;
 	}
-	return gain;
+	return fade_shape(t);
 }

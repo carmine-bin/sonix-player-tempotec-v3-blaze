@@ -1,12 +1,8 @@
 # Fallos conocidos del banco de audio (tools/audiobench.c).
 #
-# Línea base del 28 nov 2026, rama motor-audio sobre 1.3.0.7-blaze: lo que el
-# código de hoy no cumple. Estas pruebas se reportan sin parar make test. Cuando
-# una pasa, el banco lo dice y su línea se borra de aquí: a partir de ese momento
-# volver a fallar rompe la compilación.
+# Una prueba listada aquí se reporta sin parar make test. Cuando pasa, el banco
+# lo dice y su línea se borra: desde ese momento, volver a fallar rompe la
+# compilación.
 #
-# Valores de la línea base entre paréntesis; las metas están en el banco.
-
-A15.escalon         # fade: ya es rampa por muestra (antes saltos de 8 dB); la curva lineal da 0.065 dB por muestra cerca de −60 dB
-A17.recortes        # soundfield ancho 2.00 recorta en seco
-recortes.isp        # A19: un shelf de agudos +6 dB convierte picos entre muestras en recortes
+# Línea base del 28 nov 2026 (rama motor-audio sobre 1.3.0.7-blaze): 16 fallos,
+# A1-A4, A9, A10, A15-A17 y A19. Todos arreglados el 29 nov; la lista está vacía.

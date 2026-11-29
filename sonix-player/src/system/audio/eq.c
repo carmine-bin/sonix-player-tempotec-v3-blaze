@@ -132,8 +132,8 @@ static int cf_ready_cutoff;
 static int cf_ready_delay_us;
 static int cf_delay_samples;
 static double cf_alpha;  // low-pass coefficient
-static double cf_feed;   // how much of the opposite channel
-static double cf_direct; // and how much of its own, so the level does not rise
+static double cf_feed;	// k: how much of the difference the other channel makes
+static double cf_guard; // the level, 1.0 or under: what keeps the worst case from clipping
 
 static int clamp_step(int value, int min, int max, int step) {
 	if (value < min) {
@@ -2296,13 +2296,35 @@ static void crossfeed_prepare(int sample_rate) {
 	}
 	cf_delay_samples = samples;
 
-	// Strength and normalisation. A mono signal (L == R) would come out at
-	// 1 + feed, so everything is divided by that: switching crossfeed on does
-	// not raise the level or push a track already at full scale into clipping.
-	double feed = (double)cf_level / 100.0;
-	double norm = 1.0 / (1.0 + feed);
-	cf_direct = norm;
-	cf_feed = feed * norm;
+	// k = level / (1 + level): what the bass of a sound on one side brings to
+	// the other ear, and the same reduction of the difference between the ears
+	// in the bass that dividing by (1 + level) used to give.
+	double level = (double)cf_level / 100.0;
+	cf_feed = level / (1.0 + level);
+
+	// The worst an ear can get: its own channel through (1 - C) and the other
+	// through C, with C = k * low-pass * delay, both at full scale and in
+	// phase -- |1 - C| + |C| at the frequency where that is largest. Over 1.0
+	// it clips, and the whole output comes down by that much. Looked for on a
+	// log grid from 20 Hz; it runs only when a setting or the rate changes.
+	double worst = 1.0;
+	for (int i = 0; i <= 160; i++) {
+		double hz = 20.0 * pow(1000.0, i / 160.0);
+		if (hz * 2.0 >= sample_rate) {
+			break;
+		}
+		double w = 2.0 * M_PI * hz / sample_rate;
+		// H = alpha / (1 - (1 - alpha) e^-jw), then the delay e^-jwd.
+		double dr = 1.0 - (1.0 - alpha) * cos(w), di = (1.0 - alpha) * sin(w);
+		double hr = alpha * dr / (dr * dr + di * di), hi = -alpha * di / (dr * dr + di * di);
+		double cr = cos(w * samples), ci = -sin(w * samples);
+		double re = cf_feed * (hr * cr - hi * ci), im = cf_feed * (hr * ci + hi * cr);
+		double ear = hypot(1.0 - re, -im) + hypot(re, im);
+		if (ear > worst) {
+			worst = ear;
+		}
+	}
+	cf_guard = 1.0 / worst;
 }
 
 void crossfeed_reset(void) {
@@ -2371,15 +2393,18 @@ bool crossfeed_dsp_active(int channels) { return cf_enabled && channels == 2; }
 
 void crossfeed_dsp_run(double *buf, int n, int sample_rate) {
 	crossfeed_prepare(sample_rate);
-	double direct = cf_direct, feed = cf_feed;
+	double k = cf_feed, g = cf_guard;
 	for (int i = 0; i < n; i++) {
 		double l = buf[2 * i], r = buf[2 * i + 1];
 		// Both channels are filtered before the mix: what reaches an ear is the
-		// opposite channel as it was, not an already mixed signal.
+		// opposite channel as it was, not an already mixed signal. With l equal
+		// to r the two filters hold the same numbers, and the difference is
+		// exactly zero.
 		double lp_l = cf_step(&cf_left, l);
 		double lp_r = cf_step(&cf_right, r);
-		buf[2 * i] = l * direct + lp_r * feed;
-		buf[2 * i + 1] = r * direct + lp_l * feed;
+		double d = (lp_r - lp_l) * k;
+		buf[2 * i] = (l + d) * g;
+		buf[2 * i + 1] = (r - d) * g;
 	}
 }
 

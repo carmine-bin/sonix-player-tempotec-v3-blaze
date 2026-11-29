@@ -728,7 +728,8 @@ static void test_fade_steps(void) {
 // ---------------------------------------------------------------------------
 
 static void test_crossfeed_centre(void) {
-	out("\nA9 — crossfeed por defecto (60 %%, 700 Hz, 300 µs) con un sonido al centro (L = R), 44.1 kHz\n");
+	out("\nA9 — crossfeed por defecto (%d %%, %d Hz, %d µs) con un sonido al centro (L = R), 44.1 kHz\n",
+		CROSSFEED_LEVEL_DEFAULT, CROSSFEED_CUTOFF_DEFAULT, CROSSFEED_DELAY_DEFAULT);
 	int rate = 44100;
 	long frames = rate;
 	const double probes[] = {50, 100, 200, 500, 1000, 1700, 3000, 5000, 10000, 15000, 20000};
@@ -752,6 +753,25 @@ static void test_crossfeed_centre(void) {
 	}
 	out(" dB\n");
 	check("A9.centro", "variación del centro de 50 Hz a 20 kHz (máx − mín)", hi - lo, "dB", 1.0, true);
+
+	// And it still crosses: the bass of a sound hard left reaches the right
+	// ear. A level of 60 %% puts k = 0.375 of it there, -8.5 dB, less the
+	// guard against clipping.
+	sig_t side = {.kind = SIG_SINE, .hz = 100, .dbfs = -20};
+	for (long i = 0; i < frames; i++) {
+		b[2 * i] = sig_to_s24_in_32(sig_value(&side, 0, i, rate));
+		b[2 * i + 1] = 0;
+	}
+	chan_s32(b, frames, 2, 0, y);
+	fit_t in = fit_sine(y, frames / 4, frames, 100, rate);
+	neutral();
+	crossfeed_set_enabled(true);
+	run_s32(b, frames, 2, rate);
+	chan_s32(b, frames, 2, 1, y);
+	double cross = db(fit_sine(y, frames / 4, frames, 100, rate).amp / in.amp);
+	out("    sonido a la izquierda, 100 Hz: llega al oído derecho a %.2f dB\n", cross);
+	check("A9.cruce", "graves de un sonido a un lado en el otro oído (que el crossfeed siga cruzando)", cross, "dB",
+		  -10.0, false);
 	free(b), free(y);
 }
 
@@ -839,6 +859,11 @@ static void clip_mseb(void) {
 	mseb_set_enabled(true);
 }
 static void clip_crossfeed(void) { crossfeed_set_enabled(true); }
+static void clip_crossfeed_max(void) {
+	crossfeed_set_level(CROSSFEED_LEVEL_MAX);
+	crossfeed_set_delay(CROSSFEED_DELAY_MAX);
+	crossfeed_set_enabled(true);
+}
 
 static void test_clipping(void) {
 	out("\nRecortes — ruta de 24 bits, señal a −0.1 dBFS, 44.1 kHz\n");
@@ -855,6 +880,8 @@ static void test_clipping(void) {
 			  clip_mseb);
 	clip_case("recortes.crossfeed", "crossfeed, L y R en contrafase",
 			  (sig_t){.kind = SIG_SINE, .hz = 997, .dbfs = -0.1, .right = SIG_RIGHT_INVERT}, clip_crossfeed);
+	clip_case("recortes.crossfeed_max", "crossfeed 100 % y 600 µs, contrafase a 595 Hz (donde más sube)",
+			  (sig_t){.kind = SIG_SINE, .hz = 595, .dbfs = -0.1, .right = SIG_RIGHT_INVERT}, clip_crossfeed_max);
 }
 
 // ---------------------------------------------------------------------------

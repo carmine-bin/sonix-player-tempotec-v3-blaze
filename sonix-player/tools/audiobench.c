@@ -33,6 +33,7 @@
 #include "src/system/audio/eq.h"
 #include "src/system/audio/replaygain.h"
 #include "src/system/dsp/dsp.h"
+#include "src/system/dsp/downmix.h"
 #include "src/system/core/config.h"
 #include "src/system/decode/dsd.h"
 #include "src/system/library/metadata.h"
@@ -873,6 +874,48 @@ static void test_float_decode(void) {
 }
 
 // ---------------------------------------------------------------------------
+// A12: multichannel folded into stereo
+// ---------------------------------------------------------------------------
+
+static void test_downmix(void) {
+	out("\nA12 — 5.1 (FL FR FC LFE BL BR) a estéreo: un tono distinto por canal, nivel en cada lado\n");
+	int rate = 48000;
+	long frames = rate;
+	const double hz[6] = {300, 500, 1000, 60, 2000, 3000};
+	const char *name[6] = {"FL", "FR", "FC", "LFE", "BL", "BR"};
+	// ITU: centre and surrounds -3 dB, LFE out, normalised by 1 + 2 x 0.707.
+	const double n = 1.0 / (1.0 + 2.0 * M_SQRT1_2);
+	const double want[6][2] = {{n, 0}, {0, n}, {M_SQRT1_2 * n, M_SQRT1_2 * n}, {0, 0}, {M_SQRT1_2 * n, 0},
+							   {0, M_SQRT1_2 * n}};
+	int32_t *b = must(sizeof(int32_t) * 6 * frames);
+	double *y = must(sizeof(double) * frames);
+	double a = 0.5;
+	for (long i = 0; i < frames; i++) {
+		for (int c = 0; c < 6; c++) {
+			b[i * 6 + c] = (int32_t)(a * sin(2 * M_PI * hz[c] * i / rate) * FS32);
+		}
+	}
+	downmix_s32(b, (int)frames, 6);
+	double worst = 0;
+	for (int side = 0; side < 2; side++) {
+		chan_s32(b, frames, 2, side, y);
+		out("    %s:", side ? "derecha  " : "izquierda");
+		for (int c = 0; c < 6; c++) {
+			double got = fit_sine(y, 0, frames, hz[c], rate).amp / a;
+			double dev = want[c][side] > 0 ? fabs(db(got / want[c][side])) : (got > 1e-6 ? 99 : 0);
+			worst = fmax(worst, dev);
+			out("  %s %s", name[c], got > 1e-6 ? "" : "—");
+			if (got > 1e-6) {
+				out("%.1f dB", db(got));
+			}
+		}
+		out("\n");
+	}
+	check("A12.mezcla", "desvío máximo de cada canal contra la matriz ITU normalizada", worst, "dB", 0.01, true);
+	free(b), free(y);
+}
+
+// ---------------------------------------------------------------------------
 // A13: external sources through the same chain
 // ---------------------------------------------------------------------------
 
@@ -1316,6 +1359,7 @@ int main(int argc, char **argv) {
 	test_crossfeed_centre();
 	test_replaygain_levels();
 	test_float_decode();
+	test_downmix();
 	test_external();
 	test_clipping();
 	test_eq_click();

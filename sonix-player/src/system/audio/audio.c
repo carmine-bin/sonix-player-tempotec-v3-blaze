@@ -9,6 +9,7 @@
 #include "src/system/audio/swvolume.h"
 #include "src/system/audio/usbaudio.h"
 #include "src/system/dsp/dsp.h"
+#include "src/system/dsp/downmix.h"
 #include "src/system/audio/decimate.h"
 #include "src/system/core/config.h"
 #include "src/system/device/power.h"
@@ -3008,6 +3009,13 @@ static void play_wav_file(const char *filepath) {
 	if (info.out_bits == 16 && dsp_output_bits(16, true) == 32) {
 		info.out_bits = 32;
 	}
+	// More than two channels: read as the file has them, converted, then folded
+	// into stereo in place (downmix.h, A12). `ch` is what the output is opened
+	// for; info.channels stays the file's, which is what the conversion reads.
+	int ch = downmix_needed(info.channels) ? 2 : info.channels;
+	if (ch != info.channels) {
+		info.out_bits = 32;
+	}
 
 	// Progress, seeks and pauses count bytes of the file, not of what reaches the device.
 	double bytes_per_sec = (double)info.sample_rate * info.src_frame_bytes;
@@ -3017,7 +3025,7 @@ static void play_wav_file(const char *filepath) {
 	progress_current_secs = opening_position();
 	progress_floor_secs = -1.0;
 	stream_sample_rate = info.sample_rate;
-	stream_channels = info.channels;
+	stream_channels = info.channels; // what the file has, for the screen
 	stream_bits = info.bits_per_sample;
 	stream_dsd_multiple = 0;
 	stream_lossy = false;
@@ -3031,12 +3039,12 @@ static void play_wav_file(const char *filepath) {
 	// The previous track's PCM when it stayed open and suits this one, as on
 	// the decoded path.
 	snd_pcm_uframes_t period_size;
-	snd_pcm_t *pcm_handle = gapless_take(info.channels, info.sample_rate, info.out_bits, &period_size);
+	snd_pcm_t *pcm_handle = gapless_take(ch, info.sample_rate, info.out_bits, &period_size);
 	playback_follow(pcm_handle);
 	if (pcm_handle) {
 		pcm_device_open = true;
 	} else {
-		pcm_handle = open_pcm_device(info.channels, info.sample_rate, info.out_bits, &period_size);
+		pcm_handle = open_pcm_device(ch, info.sample_rate, info.out_bits, &period_size);
 	}
 	if (!pcm_handle) {
 		fclose(f);
@@ -3053,9 +3061,10 @@ static void play_wav_file(const char *filepath) {
 	health_t health;
 	health_start(&health);
 
-	int frame_bytes = info.channels * (info.out_bits / 8);
+	// A chunk as converted, before a downmix narrows it in place.
+	size_t read_frame_bytes = (size_t)info.channels * (size_t)(info.out_bits / 8);
 	long paused_at_ms = 0; // when the current pause began (device power-down clock)
-	char *buffer = malloc(period_size * frame_bytes);
+	char *buffer = malloc(period_size * read_frame_bytes);
 	// What is read from the file, when it is not already what the device takes.
 	unsigned char *raw = NULL;
 	if (buffer && wav_needs_conversion(&info)) {
@@ -3243,7 +3252,7 @@ static void play_wav_file(const char *filepath) {
 					// again. The file is already positioned where the sound
 					// stopped, so nothing else has to move.
 					snd_pcm_uframes_t new_period = period_size;
-					pcm_handle = open_pcm_device(info.channels, info.sample_rate, info.out_bits, &new_period);
+					pcm_handle = open_pcm_device(ch, info.sample_rate, info.out_bits, &new_period);
 					if (!pcm_handle) {
 						fprintf(stderr, "Audio: cannot reopen the device after a pause\n");
 						audio_command = AUDIO_CMD_STOP;
@@ -3252,7 +3261,7 @@ static void play_wav_file(const char *filepath) {
 						break;
 					}
 					if (new_period > period_size) {
-						char *bigger = realloc(buffer, new_period * frame_bytes);
+						char *bigger = realloc(buffer, new_period * read_frame_bytes);
 						if (bigger) {
 							buffer = bigger;
 						}
@@ -3296,7 +3305,7 @@ static void play_wav_file(const char *filepath) {
 			int now_route = alsa_output_key();
 			if (now_route != track_route) {
 				track_route = now_route;
-				if (!pcm_reroute(&pcm_handle, info.channels, info.sample_rate, info.out_bits,
+				if (!pcm_reroute(&pcm_handle, ch, info.sample_rate, info.out_bits,
 								 &period_size)) {
 					fprintf(stderr, "Audio: reroute failed\n");
 					pthread_mutex_lock(&audio_mutex);
@@ -3325,22 +3334,25 @@ static void play_wav_file(const char *filepath) {
 			if (raw) {
 				wav_convert(&info, raw, buffer, (size_t)frames_read);
 			}
+			if (ch != info.channels) {
+				downmix_s32((int32_t *)buffer, frames_read, info.channels);
+			}
 			health_lap(&health, STAGE_READ);
 			// The effects and the fade, from this block's place in the file.
 			double total_secs = (double)info.data_size / bytes_per_sec;
 			dsp_block_t fx = {
 				.rate = info.sample_rate,
-				.channels = info.channels,
+				.channels = ch,
 				.replaygain = true,
 				.fade_from = dsp_fade_gain((double)bytes_played / bytes_per_sec, total_secs),
 				.fade_to = dsp_fade_gain((double)(bytes_played + (int64_t)read_bytes) / bytes_per_sec, total_secs),
 			};
 			if (info.out_bits == 16) {
 				dsp_process_s16((int16_t *)buffer, frames_read, &fx);
-				levelmeter_feed_s16((short *)buffer, frames_read, info.channels, info.sample_rate);
+				levelmeter_feed_s16((short *)buffer, frames_read, ch, info.sample_rate);
 			} else {
 				dsp_process_s32((int32_t *)buffer, frames_read, &fx);
-				levelmeter_feed_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
+				levelmeter_feed_s32((int32_t *)buffer, frames_read, ch, info.sample_rate);
 			}
 		}
 		if (frames_read <= 0) {
@@ -3384,7 +3396,7 @@ static void play_wav_file(const char *filepath) {
 		// a device on the USB-C port with no control of its own. A no-op, one
 		// comparison deep, on every other route.
 		if (swvolume_active()) {
-			int samples = (int)frames_to_write * info.channels;
+			int samples = (int)frames_to_write * ch;
 			if (info.out_bits == 16) {
 				swvolume_apply_s16((short *)buffer, samples);
 			} else {
@@ -3393,7 +3405,7 @@ static void play_wav_file(const char *filepath) {
 		}
 
 		health_lap(&health, STAGE_EFFECTS);
-		snd_pcm_sframes_t written = pcm_write_recover(&pcm_handle, buffer, frames_to_write, info.channels,
+		snd_pcm_sframes_t written = pcm_write_recover(&pcm_handle, buffer, frames_to_write, ch,
 													  info.sample_rate, info.out_bits, &period_size);
 		health_lap(&health, STAGE_WRITE);
 
@@ -3434,7 +3446,7 @@ static void play_wav_file(const char *filepath) {
 					  skip_hold_prepare(pcm_handle, false, is_paused);
 	keep_open = keep_open || kept_empty;
 	if (keep_open) {
-		gapless_hold(pcm_handle, info.channels, info.sample_rate, info.out_bits, period_size, kept_empty);
+		gapless_hold(pcm_handle, ch, info.sample_rate, info.out_bits, period_size, kept_empty);
 		pcm_handle = NULL;
 	}
 
@@ -3629,7 +3641,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					   (usbaudio_active() && usb_native_format == SND_PCM_FORMAT_UNKNOWN && usbaudio_dsd_as_pcm())) &&
 					  decoder_dsd_to_pcm(dec);
 
-	int channels = decoder_channels(dec);
+	// What the decoder hands over, and what the output is opened for: a file
+	// with more than two channels is folded into stereo here, as it is read
+	// (downmix.h, A12), and everything after the read sees two.
+	int src_channels = decoder_channels(dec);
+	int channels = downmix_needed(src_channels) ? 2 : src_channels;
 	int sample_rate = decoder_sample_rate(dec);
 	uint64_t total_frames = decoder_total_pcm_frames(dec);
 	int source_bits = decoder_source_bits(dec);
@@ -3662,6 +3678,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	if (playback_speed == 1.0 && (usbaudio_active() || dsp_output_bits(source_bits, true) == 32)) {
 		out_bits = 32;
 	}
+	// A downmix has more than 16 bits in it too, and the stretcher is stereo
+	// at most: multichannel plays at 32 bits and at normal speed.
+	if (downmix_needed(src_channels)) {
+		out_bits = 32;
+	}
 	if (usb_native_format != SND_PCM_FORMAT_UNKNOWN) {
 		out_bits = 32; // four bytes of DSD a channel a frame, whatever the speed
 	}
@@ -3690,7 +3711,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	progress_current_secs = opening_position();
 	progress_floor_secs = -1.0;
 	stream_sample_rate = sample_rate;
-	stream_channels = channels;
+	stream_channels = src_channels; // what the file has, for the screen
 	stream_bits = source_bits;
 	stream_dsd_multiple = dsd_multiple;
 	stream_bitrate_kbps = decoder_bitrate_kbps(dec);
@@ -3789,7 +3810,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	long paused_at_ms = 0; // when the current pause began (device power-down clock)
 	// In the track's frames: one chunk decimated is one chunk at the device.
 	snd_pcm_uframes_t chunk_frames = decimated_chunk(period_size, out_rate, decim_factor);
-	void *buffer = malloc(chunk_frames * frame_bytes);
+	// Big enough for a chunk as read, before a downmix narrows it in place.
+	size_t read_frame_bytes = (size_t)src_channels * (size_t)(out_bits / 8);
+	void *buffer = malloc(chunk_frames * read_frame_bytes);
 	if (!buffer) {
 		fprintf(stderr, "Audio: Out of memory for period buffer\n");
 		snd_pcm_close(pcm_handle);
@@ -3829,7 +3852,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// audiobooks, which are AAC and so always 16-bit, and a hi-res FLAC has no
 	// business being played at 1.5x. NULL simply means the feature is not
 	// available and playback runs at 1.0.
-	speed_t *stretch = (out_bits == 16) ? speed_open(channels, sample_rate) : NULL;
+	speed_t *stretch = (out_bits == 16 && !downmix_needed(src_channels)) ? speed_open(channels, sample_rate) : NULL;
 	decoder_fill_t fill_ctx = {dec};
 	health_t health;
 	health_start(&health);
@@ -4055,7 +4078,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					}
 					snd_pcm_uframes_t new_chunk = decimated_chunk(new_period, out_rate, decim_factor);
 					if (new_chunk > chunk_frames) {
-						void *bigger = realloc(buffer, new_chunk * frame_bytes);
+						void *bigger = realloc(buffer, new_chunk * read_frame_bytes);
 						if (!bigger) {
 							snd_pcm_close(pcm_handle);
 							pcm_handle = NULL;
@@ -4130,12 +4153,16 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// the decimator, which takes S32 -- and never needed for them: they
 			// stop at 48 kHz.
 			float *floats = decoder_has_float(dec) && !passthrough && decim_factor == 1
-								? float_scratch((size_t)chunk_frames * (size_t)channels)
+								? float_scratch((size_t)chunk_frames * (size_t)src_channels)
 								: NULL;
 			if (floats) {
 				frames_read = decoder_read_pcm_frames_f32(dec, chunk_frames, floats);
+				downmix_f32(floats, (int)frames_read, src_channels);
 			} else {
 				frames_read = decoder_read_pcm_frames_s32(dec, chunk_frames, (int32_t *)buffer);
+				if (!passthrough) {
+					downmix_s32((int32_t *)buffer, (int)frames_read, src_channels);
+				}
 			}
 			input_frames = frames_read;
 			health_lap(&health, STAGE_READ);
@@ -4170,6 +4197,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 												   &input_frames);
 			} else {
 				frames_read = decoder_read_pcm_frames_s16(dec, chunk_frames, (short *)buffer);
+				downmix_s16((int16_t *)buffer, (int)frames_read, src_channels);
 				input_frames = frames_read;
 			}
 			health_lap(&health, STAGE_READ);

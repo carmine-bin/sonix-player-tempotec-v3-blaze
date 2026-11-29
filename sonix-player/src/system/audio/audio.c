@@ -2948,6 +2948,22 @@ static void seek_flush(snd_pcm_t *pcm, bool already_dropped) {
 	snd_pcm_prepare(pcm);
 }
 
+// The floats of an MP3 or Vorbis chunk before the chain makes samples of them
+// (decoder_read_pcm_frames_f32). Playback thread only; grown, never shrunk.
+static float *float_scratch(size_t samples) {
+	static float *data;
+	static size_t capacity;
+	if (samples > capacity) {
+		float *grown = realloc(data, samples * sizeof(float));
+		if (!grown) {
+			return NULL; // the S32 read, then, as before
+		}
+		data = grown;
+		capacity = samples;
+	}
+	return data;
+}
+
 // What a decoded block asks of the chain: its rate and channels, the track's
 // ReplayGain, and the fade's gain at its first frame and past its last. The
 // position is in the track's own frames (`bytes_played` counts `frame_bytes`
@@ -4109,7 +4125,18 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		playback_follow(pcm_handle);
 		health_mark(&health);
 		if (out_bits == 32) {
-			frames_read = decoder_read_pcm_frames_s32(dec, chunk_frames, (int32_t *)buffer);
+			// MP3 and Vorbis as floats, peaks over full scale and all, for the
+			// chain to bring down before anything clips them (A6). Not through
+			// the decimator, which takes S32 -- and never needed for them: they
+			// stop at 48 kHz.
+			float *floats = decoder_has_float(dec) && !passthrough && decim_factor == 1
+								? float_scratch((size_t)chunk_frames * (size_t)channels)
+								: NULL;
+			if (floats) {
+				frames_read = decoder_read_pcm_frames_f32(dec, chunk_frames, floats);
+			} else {
+				frames_read = decoder_read_pcm_frames_s32(dec, chunk_frames, (int32_t *)buffer);
+			}
 			input_frames = frames_read;
 			health_lap(&health, STAGE_READ);
 			if (frames_read != 0 && decim_factor > 1) {
@@ -4125,7 +4152,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				// ReplayGain first, the effects, then the fade -- dsp.h has the order.
 				dsp_block_t fx = decoded_block(out_rate, channels, total_frames, sample_rate, bytes_played,
 											   input_frames, frame_bytes);
-				dsp_process_s32((int32_t *)buffer, (int)frames_read, &fx);
+				if (floats) {
+					dsp_process_f32_to_s32(floats, (int32_t *)buffer, (int)frames_read, &fx);
+				} else {
+					dsp_process_s32((int32_t *)buffer, (int)frames_read, &fx);
+				}
 				levelmeter_feed_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
 			}
 		} else {

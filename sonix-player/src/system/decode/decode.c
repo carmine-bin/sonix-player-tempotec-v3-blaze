@@ -25,6 +25,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The synthesis in floating point, not 16-bit: a loud master's MP3 comes back
+// with peaks over full scale, and the 16-bit synthesis clamps them before any
+// gain can bring them down (A6, decoder_read_pcm_frames_f32). The 16-bit reads
+// convert from the floats, which moves the lowest bit of some samples against
+// a 16-bit synthesis and nothing else.
+#define DR_MP3_FLOAT_OUTPUT
 #define DR_MP3_IMPLEMENTATION
 #include "dr_mp3.h"
 
@@ -2513,6 +2519,29 @@ static uint64_t cue_took(decoder_t *dec, uint64_t got) {
 		dec->cue_read += got;
 	}
 	return got;
+}
+
+bool decoder_has_float(const decoder_t *dec) {
+	return dec && (dec->format == DECODE_FORMAT_MP3 || dec->format == DECODE_FORMAT_OGG_VORBIS);
+}
+
+uint64_t decoder_read_pcm_frames_f32(decoder_t *dec, uint64_t frame_count, float *pBuffer) {
+	if (!decoder_has_float(dec)) {
+		return 0;
+	}
+	frame_count = cue_clamp(dec, frame_count);
+	if (frame_count == 0) {
+		return 0;
+	}
+	uint64_t got;
+	if (dec->format == DECODE_FORMAT_MP3) {
+		got = drmp3_read_pcm_frames_f32(dec->impl.mp3, frame_count, pBuffer);
+	} else {
+		int frames_read = stb_vorbis_get_samples_float_interleaved(dec->impl.vorbis, dec->channels, pBuffer,
+																   (int)(frame_count * (uint64_t)dec->channels));
+		got = frames_read > 0 ? (uint64_t)frames_read : 0;
+	}
+	return cue_took(dec, got);
 }
 
 uint64_t decoder_read_pcm_frames_s16(decoder_t *dec, uint64_t frame_count, short *pBuffer) {

@@ -200,6 +200,41 @@ void dsp_process_s32(int32_t *frames, int frame_count, const dsp_block_t *block)
 	}
 }
 
+void dsp_process_f32_to_s32(const float *in, int32_t *out, int frame_count, const dsp_block_t *block) {
+	if (!in || !out || frame_count <= 0 || block->channels <= 0) {
+		return;
+	}
+	plan_t p;
+	bool alters = plan_for(block, &p);
+	int ch = block->channels;
+	if (!alters) {
+		// Nothing to do but turn the floats into samples, the way any S32
+		// read would: rounded, and clamped here at full scale.
+		for (long i = 0; i < (long)frame_count * ch; i++) {
+			double v = in[i] * 2147483648.0;
+			if (v > 2147483647.0) {
+				v = 2147483647.0;
+			} else if (v < -2147483648.0) {
+				v = -2147483648.0;
+			}
+			out[i] = (int32_t)(v >= 0 ? v + 0.5 : v - 0.5);
+		}
+		return;
+	}
+	for (int done = 0; done < frame_count; done += FX_PASS_FRAMES) {
+		int n = frame_count - done < FX_PASS_FRAMES ? frame_count - done : FX_PASS_FRAMES;
+		const float *src = in + (size_t)done * ch;
+		int32_t *dst = out + (size_t)done * ch;
+		for (int i = 0; i < n * ch; i++) {
+			pass[i] = src[i];
+		}
+		run_pass(&p, block, n, done, frame_count);
+		for (int i = 0; i < n * ch; i++) {
+			dst[i] = to_s32(pass[i]);
+		}
+	}
+}
+
 void dsp_process_s24_3le(unsigned char *frames, int frame_count, const dsp_block_t *block) {
 	plan_t p;
 	if (!frames || frame_count <= 0 || !plan_for(block, &p)) {

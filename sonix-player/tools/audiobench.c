@@ -829,6 +829,50 @@ static void test_replaygain_levels(void) {
 }
 
 // ---------------------------------------------------------------------------
+// A6: a lossy decoder's peaks over full scale
+// ---------------------------------------------------------------------------
+
+static void test_float_decode(void) {
+	out("\nA6 — MP3/Vorbis: un seno que sale del decodificador a +2 dBFS, con ReplayGain −6 dB\n");
+	int rate = 44100;
+	long frames = rate;
+	double a = pow(10.0, 2.0 / 20.0); // 1.26 of full scale
+	float *f = must(sizeof(float) * 2 * frames);
+	int32_t *b = must(sizeof(int32_t) * 2 * frames);
+	double *y = must(sizeof(double) * frames);
+	for (long i = 0; i < frames; i++) {
+		f[2 * i] = f[2 * i + 1] = (float)(a * sin(2 * M_PI * 997.0 * i / rate));
+	}
+	dsp_block_t blk = block_of(rate, 2);
+
+	// As floats (the new read): the gain comes before anything clips.
+	neutral();
+	replaygain_track(-6.0, 0.0);
+	for (long done = 0; done < frames; done += BLOCK) {
+		int n = (int)(frames - done < BLOCK ? frames - done : BLOCK);
+		dsp_process_f32_to_s32(f + done * 2, b + done * 2, n, &blk);
+	}
+	chan_s32(b, frames, 2, 0, y);
+	fit_t o = fit_sine(y, frames / 4, frames, 997, rate);
+
+	// As S32 (the old read): clamped on the way in, then the same gain.
+	for (long i = 0; i < 2 * frames; i++) {
+		double v = f[i] * 2147483648.0;
+		b[i] = v > 2147483647.0 ? INT32_MAX : v < -2147483648.0 ? INT32_MIN : (int32_t)v;
+	}
+	neutral();
+	replaygain_track(-6.0, 0.0);
+	run_s32(b, frames, 2, rate);
+	chan_s32(b, frames, 2, 0, y);
+	fit_t old = fit_sine(y, frames / 4, frames, 997, rate);
+	out("    como float: seno a %+.2f dBFS, residuo %.1f dBFS; recortado al entrar (antes): residuo %.1f dBFS\n",
+		db(o.amp), db(o.resid), db(old.resid));
+	check("A6.picos", "residuo de un pico de +2 dBFS del decodificador tras ReplayGain −6 dB", db(o.resid), "dBFS",
+		  -130, true);
+	free(f), free(b), free(y);
+}
+
+// ---------------------------------------------------------------------------
 // A13: external sources through the same chain
 // ---------------------------------------------------------------------------
 
@@ -1271,6 +1315,7 @@ int main(int argc, char **argv) {
 	test_fade_steps();
 	test_crossfeed_centre();
 	test_replaygain_levels();
+	test_float_decode();
 	test_external();
 	test_clipping();
 	test_eq_click();

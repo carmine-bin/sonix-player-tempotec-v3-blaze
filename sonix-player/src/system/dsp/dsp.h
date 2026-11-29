@@ -56,6 +56,13 @@ void dsp_process_s16(int16_t *frames, int frame_count, const dsp_block_t *block)
 void dsp_process_s32(int32_t *frames, int frame_count, const dsp_block_t *block);
 void dsp_process_s24_3le(unsigned char *frames, int frame_count, const dsp_block_t *block);
 
+// From a decoder's floats (full scale at 1.0, peaks over it kept) to S32, the
+// chain in between: what goes over full scale is brought down by ReplayGain or
+// an equaliser before the one reduction, not clipped on the way in (A6). With
+// nothing in the chain the floats are only rounded and clamped. `in` and `out`
+// may not overlap.
+void dsp_process_f32_to_s32(const float *in, int32_t *out, int frame_count, const dsp_block_t *block);
+
 // The fade between tracks: the first `seconds` of a track rise out of silence
 // and the last ones fall into it. The gain for a position in a track, 1.0
 // everywhere but the two ends (and everywhere when off).

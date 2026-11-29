@@ -4,8 +4,7 @@
 // for each rate from DSD64 to DSD512, plays it through dsd_to_pcm() and checks
 // the frequency and the level of what comes out (-9.03 dBFS: SACD's 0 dB sits
 // at -3), and that the samples are the filter's own definition worked out the
-// long way -- the CIC to the bit, then the compensation filter -- within two
-// steps of 32 bits. Also
+// long way -- the CIC and the compensation filter -- to the bit. Also
 // prints how long the filter took per second of audio, the figure to scale for
 // the device.
 //
@@ -104,25 +103,24 @@ static int64_t cic_reference(const unsigned char *bits, const int32_t *h, int le
 	return acc;
 }
 
-// Then the compensation filter over the CIC's last outputs, and the gain and
-// the clamp as in dsd.c.
+// Then the compensation filter over the CIC's last outputs, the gain's shift
+// and the clamp, in the same integers as dsd.c.
 static int32_t reference(const unsigned char *bits, const int32_t *h, int len, int period, uint64_t i) {
 	int taps;
-	const double *fir = dsd_pcm_filter(&taps);
+	const int32_t *fir = dsd_pcm_filter(&taps);
 	int half = taps / 2;
-	double x[64] = {0};
+	int64_t x[64] = {0};
 	assert(taps <= 64);
 	for (int k = 0; k < taps; k++) {
-		x[k] = (double)cic_reference(bits, h, len, period, i - (uint64_t)(taps - 1) + (uint64_t)k);
+		x[k] = cic_reference(bits, h, len, period, i - (uint64_t)(taps - 1) + (uint64_t)k);
 	}
-	double y = fir[half] * x[half];
+	int64_t y = (int64_t)fir[half] * x[half];
 	for (int k = 0; k < half; k++) {
-		y += fir[k] * (x[k] + x[taps - 1 - k]);
+		y += (int64_t)fir[k] * (x[k] + x[taps - 1 - k]);
 	}
-	int sum_bits = 4 * (int)log2(period);
-	double v = y * ldexp(M_SQRT2, 31 - sum_bits);
-	v = v > 2147483647.0 ? 2147483647.0 : v < -2147483648.0 ? -2147483648.0 : v;
-	return (int32_t)(v >= 0 ? v + 0.5 : v - 0.5);
+	int shift = 4 * (int)log2(period) - 1;
+	int64_t v = (y + ((int64_t)1 << (shift - 1))) >> shift;
+	return (int32_t)(v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : v);
 }
 
 static double seconds_now(void) {
@@ -171,10 +169,8 @@ int main(int argc, char **argv) {
 		assert(fabs(hz - TONE_HZ) < 2.0);
 		assert(fabs(db - -9.03) < 0.5);
 
-		// Against the long way, from the start and across a slab boundary
-		// (16384 frames at DSD64, every 2048 at DSD512) and the passes inside
-		// one: an error in the table-driven CIC is thousands of steps, the
-		// tolerance is two.
+		// Bit for bit against the long way, across a slab boundary (16384
+		// frames at DSD64, every 2048 at DSD512) and the passes inside one.
 		int period = multiples[m] / 4, len = period;
 		int32_t *h = calloc(4 * (size_t)period, sizeof(int32_t)), *next = calloc(4 * (size_t)period, sizeof(int32_t));
 		unsigned char *bits = malloc(rate / 8);
@@ -194,8 +190,7 @@ int main(int argc, char **argv) {
 		modulate(bits, rate, rate, 0);
 		// From the first output whose whole window is past the start.
 		for (uint64_t i = 33; i < 17000; i = i == 5000 ? 16000 : i + 1) {
-			int64_t diff = (int64_t)pcm[i * 2] - reference(bits, h, len, period, i);
-			assert(diff >= -2 && diff <= 2);
+			assert(pcm[i * 2] == reference(bits, h, len, period, i));
 		}
 		free(bits);
 		free(next);

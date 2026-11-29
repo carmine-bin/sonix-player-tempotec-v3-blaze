@@ -2018,88 +2018,23 @@ static void biquad_run_stereo(biquad_t *f, double *buf, int n) {
 	f->z2[1] = z2r;
 }
 
-// Two filters in a row, `f` then `g`, in one walk of the buffer: each sample
-// leaves `f` and goes straight into `g`. The operations on it are the ones the
-// two single walks make, in the same order -- only the loads and stores of the
-// buffer between them are gone.
-static void biquad_run_mono2(biquad_t *f, biquad_t *g, double *buf, int n) {
-	const double fb0 = f->b0, fb1 = f->b1, fb2 = f->b2, fa1 = f->a1, fa2 = f->a2;
-	const double gb0 = g->b0, gb1 = g->b1, gb2 = g->b2, ga1 = g->a1, ga2 = g->a2;
-	double fz1 = f->z1[0], fz2 = f->z2[0];
-	double gz1 = g->z1[0], gz2 = g->z2[0];
-	for (int i = 0; i < n; i++) {
-		double x = buf[i];
-		double y = fb0 * x + fz1;
-		fz1 = fb1 * x - fa1 * y + fz2;
-		fz2 = fb2 * x - fa2 * y;
-		double w = gb0 * y + gz1;
-		gz1 = gb1 * y - ga1 * w + gz2;
-		gz2 = gb2 * y - ga2 * w;
-		buf[i] = w;
-	}
-	f->z1[0] = fz1;
-	f->z2[0] = fz2;
-	g->z1[0] = gz1;
-	g->z2[0] = gz2;
-}
-
-static void biquad_run_stereo2(biquad_t *f, biquad_t *g, double *buf, int n) {
-	const double fb0 = f->b0, fb1 = f->b1, fb2 = f->b2, fa1 = f->a1, fa2 = f->a2;
-	const double gb0 = g->b0, gb1 = g->b1, gb2 = g->b2, ga1 = g->a1, ga2 = g->a2;
-	double fz1l = f->z1[0], fz2l = f->z2[0], fz1r = f->z1[1], fz2r = f->z2[1];
-	double gz1l = g->z1[0], gz2l = g->z2[0], gz1r = g->z1[1], gz2r = g->z2[1];
-	for (int i = 0; i < n; i++) {
-		double xl = buf[2 * i];
-		double xr = buf[2 * i + 1];
-		double yl = fb0 * xl + fz1l;
-		double yr = fb0 * xr + fz1r;
-		fz1l = fb1 * xl - fa1 * yl + fz2l;
-		fz1r = fb1 * xr - fa1 * yr + fz2r;
-		fz2l = fb2 * xl - fa2 * yl;
-		fz2r = fb2 * xr - fa2 * yr;
-		double wl = gb0 * yl + gz1l;
-		double wr = gb0 * yr + gz1r;
-		gz1l = gb1 * yl - ga1 * wl + gz2l;
-		gz1r = gb1 * yr - ga1 * wr + gz2r;
-		gz2l = gb2 * yl - ga2 * wl;
-		gz2r = gb2 * yr - ga2 * wr;
-		buf[2 * i] = wl;
-		buf[2 * i + 1] = wr;
-	}
-	f->z1[0] = fz1l;
-	f->z2[0] = fz2l;
-	f->z1[1] = fz1r;
-	f->z2[1] = fz2r;
-	g->z1[0] = gz1l;
-	g->z2[0] = gz2l;
-	g->z1[1] = gz1r;
-	g->z2[1] = gz2r;
-}
-
-// The active filters of slots [from, to) of a bank, in slot order, two at a
-// time.
+// The active filters of slots [from, to) of a bank, in slot order, one walk
+// of the buffer each.
+//
+// One at a time, not two: two filters in one walk need some 22 doubles live at
+// once, and the device's ABI (o32, 32-bit FPU registers) has 16 that hold a
+// double, so the pair spilled to the stack on every sample. Measured on the
+// X1600 with 15 filters at 192 kHz: 31.7 % of the core in pairs, 21.0 % one at
+// a time. (In float, with 32 registers, the pairs were the faster way.)
 static void slots_run_pass(biquad_t *bank, const bool *active, double *buf, int n, int channels, int from, int to) {
-	biquad_t *held = NULL; // an active filter waiting for a second one
 	for (int b = from; b < to; b++) {
 		if (!active[b]) {
 			continue;
 		}
-		if (!held) {
-			held = &bank[b];
-			continue;
-		}
 		if (channels == 2) {
-			biquad_run_stereo2(held, &bank[b], buf, n);
+			biquad_run_stereo(&bank[b], buf, n);
 		} else {
-			biquad_run_mono2(held, &bank[b], buf, n);
-		}
-		held = NULL;
-	}
-	if (held) {
-		if (channels == 2) {
-			biquad_run_stereo(held, buf, n);
-		} else {
-			biquad_run_mono(held, buf, n);
+			biquad_run_mono(&bank[b], buf, n);
 		}
 	}
 }

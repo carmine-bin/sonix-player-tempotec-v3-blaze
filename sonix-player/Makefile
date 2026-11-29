@@ -474,7 +474,27 @@ test:
 	$(CC) -O2 -Wall -I. tools/direct_selftest.c src/system/audio/eq.c src/system/audio/replaygain.c \
 		src/system/core/config.c -lpthread -lm -o $(TEST_DIR)/direct_selftest
 	$(TEST_DIR)/direct_selftest $(TEST_DIR) > $(TEST_DIR)/direct_selftest.log 2>&1
+	$(MAKE) --no-print-directory bench
 	@echo "test: all self-checks passed."
+
+# The audio bench (tools/audiobench.c): the real effects code measured against
+# fixed targets, with today's known failures in tools/audiobench-conocidos.txt.
+# The fade lives inside audio.c, which cannot be built here, so its lines are
+# copied out on every build: what is measured is what ships.
+AUDIOBENCH_SRCS = src/system/audio/eq.c src/system/audio/replaygain.c src/system/core/config.c \
+				  src/system/decode/dsd.c
+
+$(TEST_DIR)/fade_extract.c: src/system/audio/audio.c
+	@mkdir -p $(TEST_DIR)
+	sed -n '/^static volatile bool fade_enabled;/,/^static bool stop_thread/p' $< | sed '$$d' > $@
+	@grep -q '^static void fade_apply_s32' $@ || { echo "bench: the fade code moved in audio.c"; rm -f $@; exit 1; }
+
+$(TEST_DIR)/audiobench: tools/audiobench.c tools/audiobench_signals.h $(TEST_DIR)/fade_extract.c $(AUDIOBENCH_SRCS)
+	$(CC) -O2 -Wall -I. tools/audiobench.c $(AUDIOBENCH_SRCS) -lpthread -lm -o $@
+
+.PHONY: bench
+bench: $(TEST_DIR)/audiobench
+	$(TEST_DIR)/audiobench $(TEST_DIR) tools/audiobench-conocidos.txt
 
 # The flags every target object was compiled with, the optimisation levels
 # included. Rewritten only when they differ, so a change of flags rebuilds

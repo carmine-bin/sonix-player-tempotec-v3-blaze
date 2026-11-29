@@ -1,0 +1,1083 @@
+// Audio bench: measures the real processing code on the PC.
+//
+// Builds eq.c, replaygain.c and dsd.c as they are, plus the fade lines of
+// audio.c (make bench copies them out into build_test/fade_extract.c, so what
+// is measured is the code that ships, not a copy of it), feeds them the test
+// signals of audiobench_signals.h and holds every result to a fixed target:
+//
+//   bit-perfect   every effect off, flat, or behind Direct: output identical
+//                 to the input, bit for bit
+//   noise         what the effects add stays under -130 dBFS (RMS against the
+//                 full-scale peak), measured as what is left of a sine once
+//                 the best-fitting sine of the same frequency is taken away
+//   response      the filters' gain within 0.01 dB of the theory, worked out
+//                 here in double from the same RBJ formulas
+//   DC            no offset from rounding: under 0.05 of a step at 16 bits
+//   centre        crossfeed leaves a centred (mono) sound flat within +-0.5 dB
+//   clipping      no sample clipped by any effect with a signal at -0.1 dBFS
+//   DSD           3 dB over SACD's 0 dB without clipping; under 0.1 dB of
+//                 droop at 20 kHz
+//   fade          no gain step over 0.01 dB from one sample to the next
+//   clicks        moving an EQ band leaves nothing over -100 dBFS above 8 kHz
+//
+// Each check has an id (the A-codes are the ones in the fix list, "SonixOS
+// -- pendientes por arreglar"). tools/audiobench-conocidos.txt lists the ones
+// that fail today: they are reported and do not stop the build. The run fails
+// on a check that fails and is not on the list, and on one that is on the list
+// and now passes -- the fix is real, so its line comes out of the list.
+//
+//   make bench                 (or as part of make test)
+//   build_test/audiobench DIR CONOCIDOS       DIR gets audiobench.txt, the report
+//   build_test/audiobench --senales DIR       writes the test signals as WAVs
+
+#include "src/system/audio/eq.h"
+#include "src/system/audio/replaygain.h"
+#include "src/system/core/config.h"
+#include "src/system/decode/dsd.h"
+#include "src/system/library/metadata.h"
+#include "tools/audiobench_signals.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+// audio.c's fade, verbatim: fade_enabled, audio_set_fade, fade_gain_q10,
+// fade_apply_s16 and fade_apply_s32.
+#include "build_test/fade_extract.c"
+
+// audio.c hands the chain blocks of one output period: 4096 frames at 44.1 kHz.
+#define BLOCK 4096
+#define FS16 32768.0
+#define FS32 2147483648.0
+// Where eq_process_s32 clamps: 32767 scaled back up by 65536.
+#define CLAMP32 (32767LL * 65536LL)
+
+static FILE *rep; // the report: stdout and DIR/audiobench.txt
+static FILE *rep_file;
+
+static void out(const char *fmt, ...) {
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(rep, fmt, ap);
+	va_end(ap);
+	if (rep_file) {
+		va_start(ap, fmt);
+		vfprintf(rep_file, fmt, ap);
+		va_end(ap);
+	}
+}
+
+static double db(double x) { return 20.0 * log10(x > 1e-30 ? x : 1e-30); }
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	char id[40];
+	char what[120];
+	double value;
+	double limit;
+	bool below; // passes at or under the limit; otherwise at or over it
+	char unit[12];
+	bool pass;
+} result_t;
+
+#define MAX_RESULTS 64
+static result_t results[MAX_RESULTS];
+static int nresults;
+
+static void check(const char *id, const char *what, double value, const char *unit, double limit, bool below) {
+	if (nresults >= MAX_RESULTS) {
+		fprintf(rep, "bench: too many checks\n");
+		exit(2);
+	}
+	result_t *r = &results[nresults++];
+	snprintf(r->id, sizeof(r->id), "%s", id);
+	snprintf(r->what, sizeof(r->what), "%s", what);
+	snprintf(r->unit, sizeof(r->unit), "%s", unit);
+	r->value = value;
+	r->limit = limit;
+	r->below = below;
+	r->pass = below ? value <= limit : value >= limit;
+	out("  %-24s %-6s %10.3f %-8s (meta %s %g)  %s\n", id, r->pass ? "PASA" : "FALLA", value, unit,
+		below ? "<=" : ">=", limit, what);
+}
+
+// ---------------------------------------------------------------------------
+// The chain, in the order audio.c runs it, one output period at a time
+// ---------------------------------------------------------------------------
+
+static void run_s16(int16_t *buf, long frames, int ch, int rate) {
+	for (long done = 0; done < frames; done += BLOCK) {
+		int n = (int)(frames - done < BLOCK ? frames - done : BLOCK);
+		short *p = buf + done * ch;
+		replaygain_process(p, n, ch);
+		eq_process(p, n, ch, rate);
+		soundfield_process(p, n, ch);
+		crossfeed_process(p, n, ch, rate);
+		mono_process(p, n, ch);
+		balance_process(p, n, ch);
+	}
+}
+
+static void run_s32(int32_t *buf, long frames, int ch, int rate) {
+	for (long done = 0; done < frames; done += BLOCK) {
+		int n = (int)(frames - done < BLOCK ? frames - done : BLOCK);
+		int32_t *p = buf + done * ch;
+		replaygain_process_s32(p, n, ch);
+		eq_process_s32(p, n, ch, rate);
+		soundfield_process_s32(p, n, ch);
+		crossfeed_process_s32(p, n, ch, rate);
+		mono_process_s32(p, n, ch);
+		balance_process_s32(p, n, ch);
+	}
+}
+
+// Every effect off and at its starting values.
+static void neutral(void) {
+	direct_set_enabled(false);
+	eq_reset();
+	eq_set_enabled(false);
+	mseb_reset();
+	mseb_set_enabled(false);
+	peq_reset();
+	peq_set_enabled(false);
+	soundfield_set_width(SOUNDFIELD_WIDTH_DEFAULT);
+	soundfield_set_enabled(false);
+	crossfeed_set_level(CROSSFEED_LEVEL_DEFAULT);
+	crossfeed_set_cutoff(CROSSFEED_CUTOFF_DEFAULT);
+	crossfeed_set_delay(CROSSFEED_DELAY_DEFAULT);
+	crossfeed_set_enabled(false);
+	crossfeed_reset();
+	mono_set_enabled(false);
+	balance_set_value(BALANCE_CENTRE);
+	balance_set_enabled(false);
+	replaygain_set_mode(REPLAYGAIN_OFF);
+	replaygain_load(NULL);
+	audio_set_fade(false, 3);
+}
+
+static void peq_one(int index, int type, int freq, int gain_tenths, int q_cent) {
+	peq_band_t b = {.on = true, .type = type, .freq = freq, .gain_tenths = gain_tenths, .q_cent = q_cent};
+	peq_set_band(index, &b);
+	peq_set_enabled(true);
+}
+
+static void replaygain_track(double gain_db, double peak) {
+	static song_metadata_t meta;
+	memset(&meta, 0, sizeof(meta));
+	meta.has_track_gain = true;
+	meta.track_gain_db = (float)gain_db;
+	meta.track_peak = (float)peak;
+	replaygain_set_mode(REPLAYGAIN_TRACK);
+	replaygain_load(&meta);
+}
+
+// ---------------------------------------------------------------------------
+// Analysis
+// ---------------------------------------------------------------------------
+
+static void chan_s16(const int16_t *b, long frames, int ch, int c, double *o) {
+	for (long i = 0; i < frames; i++) {
+		o[i] = b[i * ch + c] / FS16;
+	}
+}
+
+static void chan_s32(const int32_t *b, long frames, int ch, int c, double *o) {
+	for (long i = 0; i < frames; i++) {
+		o[i] = b[i * ch + c] / FS32;
+	}
+}
+
+typedef struct {
+	double amp;	  // of the fitted sine
+	double dc;	  // the fitted offset
+	double resid; // RMS of what is left
+} fit_t;
+
+// Least squares of y[from..to) against sin, cos at `hz` and a constant: the
+// sine the signal carries, its offset, and everything else -- noise,
+// distortion, anything an effect added that is not that sine.
+static fit_t fit_sine(const double *y, long from, long to, double hz, int rate) {
+	double m[3][4] = {{0}};
+	double w = 2.0 * M_PI * hz / rate;
+	for (long n = from; n < to; n++) {
+		double v[3] = {sin(w * n), cos(w * n), 1.0};
+		for (int i = 0; i < 3; i++) {
+			for (int j = 0; j < 3; j++) {
+				m[i][j] += v[i] * v[j];
+			}
+			m[i][3] += v[i] * y[n];
+		}
+	}
+	// Gauss-Jordan on the 3x3 system.
+	for (int i = 0; i < 3; i++) {
+		int p = i;
+		for (int k = i + 1; k < 3; k++) {
+			if (fabs(m[k][i]) > fabs(m[p][i])) {
+				p = k;
+			}
+		}
+		for (int j = 0; j < 4; j++) {
+			double t = m[i][j];
+			m[i][j] = m[p][j];
+			m[p][j] = t;
+		}
+		for (int k = 0; k < 3; k++) {
+			if (k == i) {
+				continue;
+			}
+			double f = m[k][i] / m[i][i];
+			for (int j = i; j < 4; j++) {
+				m[k][j] -= f * m[i][j];
+			}
+		}
+	}
+	double a = m[0][3] / m[0][0], b = m[1][3] / m[1][1], d = m[2][3] / m[2][2];
+	double sum = 0;
+	for (long n = from; n < to; n++) {
+		double e = y[n] - a * sin(w * n) - b * cos(w * n) - d;
+		sum += e * e;
+	}
+	fit_t f = {hypot(a, b), d, sqrt(sum / (double)(to - from))};
+	return f;
+}
+
+// A biquad in double: the reference the real filters are held to, and the
+// high-pass that looks for clicks.
+typedef struct {
+	double b0, b1, b2, a1, a2;
+	double z1, z2;
+} dbq_t;
+
+enum { R_PEAK, R_LOWSHELF, R_HIGHSHELF, R_HIGHPASS };
+
+// RBJ's cookbook, with the shelf width from Q as eq.c takes it.
+static dbq_t rbj(int type, double f0, double gain_db, double q, int rate) {
+	double A = pow(10.0, gain_db / 40.0), w0 = 2.0 * M_PI * f0 / rate;
+	double cw = cos(w0), sw = sin(w0), al = sw / (2.0 * q), sq = sqrt(A);
+	double b0, b1, b2, a0, a1, a2;
+	switch (type) {
+	case R_PEAK:
+		b0 = 1 + al * A, b1 = -2 * cw, b2 = 1 - al * A, a0 = 1 + al / A, a1 = -2 * cw, a2 = 1 - al / A;
+		break;
+	case R_LOWSHELF:
+		b0 = A * ((A + 1) - (A - 1) * cw + 2 * sq * al);
+		b1 = 2 * A * ((A - 1) - (A + 1) * cw);
+		b2 = A * ((A + 1) - (A - 1) * cw - 2 * sq * al);
+		a0 = (A + 1) + (A - 1) * cw + 2 * sq * al;
+		a1 = -2 * ((A - 1) + (A + 1) * cw);
+		a2 = (A + 1) + (A - 1) * cw - 2 * sq * al;
+		break;
+	case R_HIGHSHELF:
+		b0 = A * ((A + 1) + (A - 1) * cw + 2 * sq * al);
+		b1 = -2 * A * ((A - 1) + (A + 1) * cw);
+		b2 = A * ((A + 1) + (A - 1) * cw - 2 * sq * al);
+		a0 = (A + 1) - (A - 1) * cw + 2 * sq * al;
+		a1 = 2 * ((A - 1) - (A + 1) * cw);
+		a2 = (A + 1) - (A - 1) * cw - 2 * sq * al;
+		break;
+	default: // R_HIGHPASS
+		b0 = (1 + cw) / 2, b1 = -(1 + cw), b2 = (1 + cw) / 2, a0 = 1 + al, a1 = -2 * cw, a2 = 1 - al;
+		break;
+	}
+	dbq_t f = {b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0, 0, 0};
+	return f;
+}
+
+static double dbq_gain_db(const dbq_t *f, double hz, int rate) {
+	double w = 2.0 * M_PI * hz / rate;
+	double nr = f->b0 + f->b1 * cos(w) + f->b2 * cos(2 * w), ni = -f->b1 * sin(w) - f->b2 * sin(2 * w);
+	double dr = 1 + f->a1 * cos(w) + f->a2 * cos(2 * w), di = -f->a1 * sin(w) - f->a2 * sin(2 * w);
+	return 10.0 * log10((nr * nr + ni * ni) / (dr * dr + di * di));
+}
+
+static double dbq_run(dbq_t *f, double x) {
+	double y = f->b0 * x + f->z1;
+	f->z1 = f->b1 * x - f->a1 * y + f->z2;
+	f->z2 = f->b2 * x - f->a2 * y;
+	return y;
+}
+
+// ---------------------------------------------------------------------------
+// Buffers
+// ---------------------------------------------------------------------------
+
+static void *must(size_t bytes) {
+	void *p = calloc(1, bytes);
+	if (!p) {
+		fprintf(rep, "bench: out of memory\n");
+		exit(2);
+	}
+	return p;
+}
+
+// ---------------------------------------------------------------------------
+// Bit-perfect
+// ---------------------------------------------------------------------------
+
+static const sig_t BP_SIGNALS[] = {
+	{.kind = SIG_SINE, .hz = 997, .dbfs = 0},
+	{.kind = SIG_SINE, .hz = 997, .dbfs = -20},
+	{.kind = SIG_SINE, .hz = 997, .dbfs = -60},
+	{.kind = SIG_MULTITONE, .dbfs = -1},
+	{.kind = SIG_SWEEP, .dbfs = -1, .seconds = 1.0},
+	{.kind = SIG_NOISE, .dbfs = -12, .right = SIG_RIGHT_NOISE},
+	{.kind = SIG_SILENCE},
+	{.kind = SIG_ISP, .dbfs = 0},
+};
+static const int RATES[] = {44100, 48000, 96000, 192000};
+#define NRATES ((int)(sizeof(RATES) / sizeof(RATES[0])))
+
+// Every effect switched on and at a setting that does nothing.
+static void flat_but_on(void) {
+	eq_set_enabled(true);
+	mseb_set_enabled(true);
+	peq_set_enabled(true);
+	soundfield_set_enabled(true);
+	balance_set_enabled(true);
+}
+
+// Every effect on and changing the sound, then Direct over them.
+static void all_on_then_direct(void) {
+	eq_set_band(5, 6);
+	eq_set_enabled(true);
+	mseb_set_value(1, 50);
+	mseb_set_enabled(true);
+	peq_one(0, PEQ_TYPE_PEAK, 1000, 60, 100);
+	soundfield_set_width(150);
+	soundfield_set_enabled(true);
+	crossfeed_set_enabled(true);
+	mono_set_enabled(true);
+	balance_set_value(-60);
+	balance_set_enabled(true);
+	replaygain_track(-6.0, 0.5);
+	direct_set_enabled(true);
+}
+
+static void test_bitperfect(void) {
+	out("\nBit-perfect: 8 señales x 4 frecuencias x 16 y 24 bits, 1 s cada una\n");
+	void (*states[3])(void) = {NULL, flat_but_on, all_on_then_direct};
+	const char *ids[3] = {"bitperfect.neutro", "bitperfect.plano", "bitperfect.direct"};
+	const char *what[3] = {"todo apagado", "todo encendido pero plano (EQ 0 dB, ancho 1.00, balance 0)",
+						   "todo encendido y cambiando el sonido, con Direct"};
+	for (int s = 0; s < 3; s++) {
+		long diffs = 0;
+		for (int r = 0; r < NRATES; r++) {
+			int rate = RATES[r];
+			long frames = rate;
+			int16_t *a16 = must(sizeof(int16_t) * 2 * frames), *b16 = must(sizeof(int16_t) * 2 * frames);
+			int32_t *a32 = must(sizeof(int32_t) * 2 * frames), *b32 = must(sizeof(int32_t) * 2 * frames);
+			for (size_t k = 0; k < sizeof(BP_SIGNALS) / sizeof(BP_SIGNALS[0]); k++) {
+				sig_fill_s16(&BP_SIGNALS[k], a16, frames, 2, rate, 0);
+				sig_fill_s32(&BP_SIGNALS[k], a32, frames, 2, rate, 0);
+				neutral();
+				if (states[s]) {
+					states[s]();
+				}
+				memcpy(b16, a16, sizeof(int16_t) * 2 * frames);
+				memcpy(b32, a32, sizeof(int32_t) * 2 * frames);
+				run_s16(b16, frames, 2, rate);
+				run_s32(b32, frames, 2, rate);
+				for (long i = 0; i < 2 * frames; i++) {
+					diffs += (a16[i] != b16[i]) + (a32[i] != b32[i]);
+				}
+			}
+			free(a16), free(b16), free(a32), free(b32);
+		}
+		check(ids[s], what[s], (double)diffs, "muestras", 0, true);
+	}
+}
+
+// ---------------------------------------------------------------------------
+// A1 / A2: the filters' noise
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	const char *name;
+	void (*setup)(void);
+} eq_case_t;
+
+static void case_shelf105(void) { peq_one(0, PEQ_TYPE_LOWSHELF, 105, 60, 70); }
+static void case_shelf25(void) { peq_one(0, PEQ_TYPE_LOWSHELF, 25, 60, 70); }
+static void case_geq(void) {
+	eq_set_band(0, 6);
+	eq_set_band(9, 3);
+	eq_set_enabled(true);
+}
+static void case_mseb(void) {
+	mseb_set_value(1, 50);
+	mseb_set_enabled(true);
+}
+
+static const eq_case_t EQ_CASES[] = {
+	{"PEQ shelf graves 105 Hz +6 dB Q0.70 (típico AutoEq)", case_shelf105},
+	{"PEQ shelf graves 25 Hz +6 dB Q0.70", case_shelf25},
+	{"EQ gráfico 31 Hz +6, 16 kHz +3", case_geq},
+	{"MSEB graves (bass0) +50", case_mseb},
+};
+#define NCASES ((int)(sizeof(EQ_CASES) / sizeof(EQ_CASES[0])))
+
+// One sine through one setting on the 24-bit path; the residual of the output
+// in dBFS, and of the input for reference.
+static double eq_noise_s32(const eq_case_t *c, int rate, double level, double *input_db) {
+	long frames = rate; // 1 s; the first quarter is left to the filters to settle
+	sig_t s = {.kind = SIG_SINE, .hz = 997, .dbfs = level};
+	int32_t *b = must(sizeof(int32_t) * 2 * frames);
+	double *y = must(sizeof(double) * frames);
+	sig_fill_s32(&s, b, frames, 2, rate, 0);
+	chan_s32(b, frames, 2, 0, y);
+	fit_t in = fit_sine(y, frames / 4, frames, 997, rate);
+	neutral();
+	c->setup();
+	run_s32(b, frames, 2, rate);
+	chan_s32(b, frames, 2, 0, y);
+	fit_t o = fit_sine(y, frames / 4, frames, 997, rate);
+	free(b), free(y);
+	if (input_db) {
+		*input_db = db(in.resid);
+	}
+	return db(o.resid);
+}
+
+static void test_eq_noise(void) {
+	out("\nA1 — ruido de los filtros en la ruta de 24 bits (seno 997 Hz, residuo RMS en dBFS)\n");
+	const int rates[] = {44100, 96000, 192000};
+	const char *ids[] = {"A1.ruido.44k", "A1.ruido.96k", "A1.ruido.192k"};
+	double floor_db = 0;
+	for (int r = 0; r < 3; r++) {
+		double worst = -400;
+		for (int c = 0; c < NCASES; c++) {
+			double in_db;
+			double at20 = eq_noise_s32(&EQ_CASES[c], rates[r], -20, &in_db);
+			double at1 = eq_noise_s32(&EQ_CASES[c], rates[r], -1, NULL);
+			out("    %6d Hz  %-52s  −20 dBFS: %7.1f   −1 dBFS: %7.1f\n", rates[r], EQ_CASES[c].name, at20, at1);
+			worst = fmax(worst, fmax(at20, at1));
+			floor_db = in_db;
+		}
+		char what[120];
+		snprintf(what, sizeof(what), "peor caso a %d Hz", rates[r]);
+		check(ids[r], what, worst, "dBFS", -130, true);
+	}
+	out("    (piso de la señal de entrada de 24 bits: %.1f dBFS)\n", floor_db);
+}
+
+// A2: a 16-bit track with an effect on goes back out at 16 bits, undithered.
+static void test_16bit_requant(void) {
+	out("\nA2 — pista de 16 bits con efectos: ruido que agrega la ruta de 16 bits (44.1 kHz)\n");
+	int rate = 44100;
+	long frames = rate;
+	sig_t s = {.kind = SIG_SINE, .hz = 997, .dbfs = -20};
+	int16_t *b = must(sizeof(int16_t) * 2 * frames);
+	double *y = must(sizeof(double) * frames);
+	sig_fill_s16(&s, b, frames, 2, rate, 0);
+	chan_s16(b, frames, 2, 0, y);
+	fit_t in = fit_sine(y, frames / 4, frames, 997, rate);
+	neutral();
+	case_shelf105();
+	run_s16(b, frames, 2, rate);
+	chan_s16(b, frames, 2, 0, y);
+	fit_t o = fit_sine(y, frames / 4, frames, 997, rate);
+	double g = o.amp / in.amp;
+	double added = sqrt(fmax(o.resid * o.resid - g * g * in.resid * in.resid, 0));
+	out("    entrada: residuo %.1f dBFS; salida: residuo %.1f dBFS, ganancia %+.2f dB\n", db(in.resid), db(o.resid),
+		db(g));
+	check("A2.ruido16", "ruido agregado a una pista de 16 bits por PEQ shelf 105 Hz +6 dB", db(added), "dBFS", -130,
+		  true);
+	free(b), free(y);
+}
+
+// ---------------------------------------------------------------------------
+// A1: response against the theory
+// ---------------------------------------------------------------------------
+
+// The chain's measured gain at one frequency, in dB, on the 24-bit path.
+static double chain_gain_db(void (*setup)(void), double hz, int rate, int32_t *b, double *y, long frames) {
+	sig_t s = {.kind = SIG_SINE, .hz = hz, .dbfs = -6};
+	sig_fill_s32(&s, b, frames, 2, rate, 0);
+	chan_s32(b, frames, 2, 0, y);
+	fit_t in = fit_sine(y, rate / 2, frames, hz, rate);
+	neutral();
+	setup();
+	run_s32(b, frames, 2, rate);
+	chan_s32(b, frames, 2, 0, y);
+	fit_t o = fit_sine(y, rate / 2, frames, hz, rate);
+	return db(o.amp / in.amp);
+}
+
+static int resp_knee;
+static void resp_setup(void) { peq_one(0, PEQ_TYPE_LOWSHELF, resp_knee, -60, 70); }
+
+// The shape of the curve, not its level: every gain is taken relative to the
+// one at an eighth of the sample rate, where the shelf is flat. That level
+// carries the chain's own -0.5 dB ceiling (CLIP_GUARD_CEILING_DB in eq.c),
+// which is deliberate and is not what this checks.
+static void test_eq_response(void) {
+	out("\nA1 — forma de la respuesta de un shelf de graves −6 dB Q0.70 contra la teoría en double\n");
+	out("    (relativa a la ganancia en fs/8; ahí la cadena aplica a propósito su techo de −0.5 dB)\n");
+	const int rates[] = {44100, 192000};
+	const int knees[] = {25, 105};
+	const double probes[] = {20, 50, 200, 1000};
+	double worst = 0;
+	for (int r = 0; r < 2; r++) {
+		int rate = rates[r];
+		long frames = rate * 3 / 2; // 1.5 s, the first half second to settle
+		int32_t *b = must(sizeof(int32_t) * 2 * frames);
+		double *y = must(sizeof(double) * frames);
+		for (int k = 0; k < 2; k++) {
+			resp_knee = knees[k];
+			dbq_t ref = rbj(R_LOWSHELF, knees[k], -6.0, 0.70, rate);
+			double flat_hz = rate / 8.0;
+			double level = chain_gain_db(resp_setup, flat_hz, rate, b, y, frames) - dbq_gain_db(&ref, flat_hz, rate);
+			out("    %6d Hz  shelf %3d Hz (nivel %+.3f dB):", rate, knees[k], level);
+			for (size_t p = 0; p < sizeof(probes) / sizeof(probes[0]); p++) {
+				double dev =
+					chain_gain_db(resp_setup, probes[p], rate, b, y, frames) - level - dbq_gain_db(&ref, probes[p], rate);
+				out("  %g Hz %+.4f", probes[p], dev);
+				worst = fmax(worst, fabs(dev));
+			}
+			out(" dB\n");
+		}
+		free(b), free(y);
+	}
+	check("A1.respuesta", "desvío máximo de la forma de la respuesta contra la teoría", worst, "dB", 0.01, true);
+}
+
+// ---------------------------------------------------------------------------
+// A3: truncation offsets at 16 bits
+// ---------------------------------------------------------------------------
+
+static void test_dc(void) {
+	out("\nA3 — offset de DC por truncar en vez de redondear (ruta de 16 bits, seno −20 dBFS)\n");
+	int rate = 44100;
+	long frames = 2L * rate;
+	sig_t s = {.kind = SIG_SINE, .hz = 997, .dbfs = -20};
+	int16_t *a = must(sizeof(int16_t) * 2 * frames), *b = must(sizeof(int16_t) * 2 * frames);
+	double *y = must(sizeof(double) * frames);
+	sig_fill_s16(&s, a, frames, 2, rate, 0);
+	chan_s16(a, frames, 2, 0, y);
+	double dc_in = fit_sine(y, 0, frames, 997, rate).dc;
+
+	// ReplayGain, a track asking for 6 dB less.
+	neutral();
+	replaygain_track(-6.0, 0.5);
+	memcpy(b, a, sizeof(int16_t) * 2 * frames);
+	run_s16(b, frames, 2, rate);
+	chan_s16(b, frames, 2, 0, y);
+	double dc = (fit_sine(y, 0, frames, 997, rate).dc - dc_in) * FS16;
+	check("A3.dc.replaygain16", "ReplayGain −6 dB", fabs(dc), "LSB", 0.05, true);
+
+	// Balance 6 dB to the left: the right channel is the one scaled.
+	neutral();
+	balance_set_value(-60);
+	balance_set_enabled(true);
+	memcpy(b, a, sizeof(int16_t) * 2 * frames);
+	run_s16(b, frames, 2, rate);
+	chan_s16(b, frames, 2, 1, y);
+	dc = (fit_sine(y, 0, frames, 997, rate).dc - dc_in) * FS16;
+	check("A3.dc.balance16", "balance 6 dB a la izquierda, canal derecho", fabs(dc), "LSB", 0.05, true);
+
+	// The fade, as audio.c applies it: one gain per period, from the position.
+	neutral();
+	audio_set_fade(true, 3);
+	memcpy(b, a, sizeof(int16_t) * 2 * frames);
+	double bias = 0;
+	for (long done = 0; done < frames; done += BLOCK) {
+		int n = (int)(frames - done < BLOCK ? frames - done : BLOCK);
+		int gain = fade_gain_q10((double)done / rate, 60.0);
+		fade_apply_s16(b + done * 2, n * 2, gain);
+		for (long i = done * 2; i < (done + n) * 2; i++) {
+			bias += b[i] - a[i] * gain / 1024.0;
+		}
+	}
+	check("A3.dc.fade16", "fade de entrada de 3 s", fabs(bias / (2.0 * frames)), "LSB", 0.05, true);
+	free(a), free(b), free(y);
+}
+
+// ---------------------------------------------------------------------------
+// A15: the fade's steps
+// ---------------------------------------------------------------------------
+
+static void test_fade_steps(void) {
+	out("\nA15 — escalones del fade (3 s, 44.1 kHz, un periodo de %d frames)\n", BLOCK);
+	int rate = 44100;
+	double total = 60.0;
+	audio_set_fade(true, 3);
+	// The gain audio.c holds over each period, in to the start and out to the end.
+	double worst = 0;
+	int prev = -1;
+	double where = 0;
+	for (int pass = 0; pass < 2; pass++) {
+		double from = pass == 0 ? 0.0 : total - 3.5;
+		prev = -1;
+		for (long f = (long)(from * rate); f < (long)((from + 3.5) * rate); f += BLOCK) {
+			int g = fade_gain_q10((double)f / rate, total);
+			// Only where the music is still loud enough to hear the step: over
+			// -60 dB.
+			if (prev > 0 && g > 0 && prev >= 1 && fmin(prev, g) / 1024.0 > 0.001) {
+				double step = fabs(db((double)g / prev));
+				if (step > worst) {
+					worst = step;
+					where = (double)f / rate;
+				}
+			}
+			prev = g;
+		}
+	}
+	out("    mayor escalón a los %.2f s de la pista\n", where);
+	check("A15.escalon", "mayor salto de ganancia entre dos muestras seguidas", worst, "dB", 0.01, true);
+	audio_set_fade(false, 3);
+}
+
+// ---------------------------------------------------------------------------
+// A9: crossfeed on a centred sound
+// ---------------------------------------------------------------------------
+
+static void test_crossfeed_centre(void) {
+	out("\nA9 — crossfeed por defecto (60 %%, 700 Hz, 300 µs) con un sonido al centro (L = R), 44.1 kHz\n");
+	int rate = 44100;
+	long frames = rate;
+	const double probes[] = {50, 100, 200, 500, 1000, 1700, 3000, 5000, 10000, 15000, 20000};
+	int32_t *b = must(sizeof(int32_t) * 2 * frames);
+	double *y = must(sizeof(double) * frames);
+	double lo = 1e9, hi = -1e9;
+	out("   ");
+	for (size_t p = 0; p < sizeof(probes) / sizeof(probes[0]); p++) {
+		sig_t s = {.kind = SIG_SINE, .hz = probes[p], .dbfs = -20};
+		sig_fill_s32(&s, b, frames, 2, rate, 0);
+		chan_s32(b, frames, 2, 0, y);
+		fit_t in = fit_sine(y, frames / 4, frames, probes[p], rate);
+		neutral();
+		crossfeed_set_enabled(true);
+		run_s32(b, frames, 2, rate);
+		chan_s32(b, frames, 2, 0, y);
+		fit_t o = fit_sine(y, frames / 4, frames, probes[p], rate);
+		double g = db(o.amp / in.amp);
+		out(" %g Hz %+.2f", probes[p], g);
+		lo = fmin(lo, g), hi = fmax(hi, g);
+	}
+	out(" dB\n");
+	check("A9.centro", "variación del centro de 50 Hz a 20 kHz (máx − mín)", hi - lo, "dB", 1.0, true);
+	free(b), free(y);
+}
+
+// ---------------------------------------------------------------------------
+// Clipping, A17 among them
+// ---------------------------------------------------------------------------
+
+static long clipped_s32(const int32_t *b, long samples) {
+	long n = 0;
+	for (long i = 0; i < samples; i++) {
+		n += (b[i] >= CLAMP32 || b[i] <= -CLAMP32);
+	}
+	return n;
+}
+
+static void clip_case(const char *id, const char *what, sig_t s, void (*setup)(void)) {
+	int rate = 44100;
+	long frames = rate;
+	int32_t *b = must(sizeof(int32_t) * 2 * frames);
+	sig_fill_s32(&s, b, frames, 2, rate, 0);
+	long before = clipped_s32(b, 2 * frames);
+	neutral();
+	setup();
+	run_s32(b, frames, 2, rate);
+	check(id, what, (double)(clipped_s32(b, 2 * frames) - before), "muestras", 0, true);
+	free(b);
+}
+
+static void clip_soundfield(void) {
+	soundfield_set_width(SOUNDFIELD_WIDTH_MAX);
+	soundfield_set_enabled(true);
+}
+static void clip_peq(void) { peq_one(0, PEQ_TYPE_PEAK, 1000, 120, 100); }
+static void clip_geq(void) {
+	eq_set_band(5, 12);
+	eq_set_enabled(true);
+}
+static void clip_isp(void) { peq_one(0, PEQ_TYPE_HIGHSHELF, 8000, 60, 70); }
+static void clip_mseb(void) {
+	mseb_set_value(1, 100);
+	mseb_set_value(9, 100);
+	mseb_set_enabled(true);
+}
+static void clip_crossfeed(void) { crossfeed_set_enabled(true); }
+
+static void test_clipping(void) {
+	out("\nRecortes — ruta de 24 bits, señal a −0.1 dBFS, 44.1 kHz\n");
+	clip_case("A17.recortes", "soundfield ancho 2.00, L 997 Hz y R 1499 Hz",
+			  (sig_t){.kind = SIG_SINE, .hz = 997, .dbfs = -0.1, .right = SIG_RIGHT_TONE, .right_hz = 1499},
+			  clip_soundfield);
+	clip_case("recortes.peq", "PEQ pico 1 kHz +12 dB con un seno de 1 kHz",
+			  (sig_t){.kind = SIG_SINE, .hz = 1000, .dbfs = -0.1}, clip_peq);
+	clip_case("recortes.geq", "EQ gráfico 1 kHz +12 dB con un seno de 1 kHz",
+			  (sig_t){.kind = SIG_SINE, .hz = 1000, .dbfs = -0.1}, clip_geq);
+	clip_case("recortes.isp", "PEQ shelf agudos 8 kHz +6 dB, picos entre muestras",
+			  (sig_t){.kind = SIG_ISP, .dbfs = -0.1}, clip_isp);
+	clip_case("recortes.mseb", "MSEB graves y aire +100, barrido", (sig_t){.kind = SIG_SWEEP, .dbfs = -0.1, .seconds = 1.0},
+			  clip_mseb);
+	clip_case("recortes.crossfeed", "crossfeed, L y R en contrafase",
+			  (sig_t){.kind = SIG_SINE, .hz = 997, .dbfs = -0.1, .right = SIG_RIGHT_INVERT}, clip_crossfeed);
+}
+
+// ---------------------------------------------------------------------------
+// A16: moving an EQ band while it plays
+// ---------------------------------------------------------------------------
+
+static void test_eq_click(void) {
+	out("\nA16 — mover una banda del PEQ mientras suena (pico 1 kHz de −3 a +3 dB, seno 1 kHz −6 dBFS)\n");
+	int rate = 44100;
+	long frames = rate * 3 / 2;
+	long change = (rate / BLOCK) * BLOCK; // the period boundary just before 1 s
+	sig_t s = {.kind = SIG_SINE, .hz = 1000, .dbfs = -6};
+	int32_t *b = must(sizeof(int32_t) * 2 * frames);
+	sig_fill_s32(&s, b, frames, 2, rate, 0);
+	neutral();
+	peq_one(0, PEQ_TYPE_PEAK, 1000, -30, 100);
+	run_s32(b, change, 2, rate);
+	peq_one(0, PEQ_TYPE_PEAK, 1000, 30, 100);
+	run_s32(b + change * 2, frames - change, 2, rate);
+
+	// Eighth-order Butterworth high-pass at 8 kHz: the 1 kHz tone falls ~145 dB,
+	// a click does not.
+	const double qs[4] = {0.50979558, 0.60134489, 0.89997622, 2.56291545};
+	dbq_t hp[4];
+	for (int k = 0; k < 4; k++) {
+		hp[k] = rbj(R_HIGHPASS, 8000, 0, qs[k], rate);
+	}
+	double steady = 0, burst = 0;
+	for (long i = 0; i < frames; i++) {
+		double v = b[i * 2] / FS32;
+		for (int k = 0; k < 4; k++) {
+			v = dbq_run(&hp[k], v);
+		}
+		if (i > rate * 4 / 10 && i < change) {
+			steady = fmax(steady, fabs(v));
+		} else if (i >= change && i < change + rate / 20) {
+			burst = fmax(burst, fabs(v));
+		}
+	}
+	out("    sobre 8 kHz: %.1f dBFS en estado estable, %.1f dBFS en los 50 ms tras el cambio\n", db(steady), db(burst));
+	check("A16.clic", "pico sobre 8 kHz tras mover la banda", db(burst), "dBFS", -100, true);
+	free(b);
+}
+
+// ---------------------------------------------------------------------------
+// DSD to PCM: A10 (gain and clamp) and A4 (droop)
+// ---------------------------------------------------------------------------
+
+static void put32(unsigned char *p, uint32_t v) {
+	for (int i = 0; i < 4; i++) {
+		p[i] = (unsigned char)(v >> (8 * i));
+	}
+}
+static void put64(unsigned char *p, uint64_t v) {
+	put32(p, (uint32_t)v);
+	put32(p + 4, (uint32_t)(v >> 32));
+}
+
+// A stereo .dsf of one tone through a second-order sigma-delta modulator.
+// `modulation` is of the stream's range: SACD's 0 dB is 0.5.
+static void write_dsf(const char *path, uint32_t rate, double seconds, double hz, double modulation) {
+	const uint64_t block = 4096;
+	uint64_t bits = (uint64_t)(rate * seconds) / 8 * 8;
+	uint64_t bytes = bits / 8;
+	uint64_t blocks = (bytes + block - 1) / block;
+	uint64_t data = blocks * block * 2;
+
+	unsigned char head[92] = {0};
+	memcpy(head, "DSD ", 4);
+	put64(head + 4, 28);
+	put64(head + 12, 92 + data);
+	memcpy(head + 28, "fmt ", 4);
+	put64(head + 32, 52);
+	put32(head + 40, 1);
+	put32(head + 48, 2);
+	put32(head + 52, 2);
+	put32(head + 56, rate);
+	put32(head + 60, 1); // LSB first
+	put64(head + 64, bits);
+	put32(head + 72, (uint32_t)block);
+	memcpy(head + 80, "data", 4);
+	put64(head + 84, 12 + data);
+
+	unsigned char *ch = must((size_t)(blocks * block));
+	double i1 = 0, i2 = 0, y = 0;
+	for (uint64_t n = 0; n < bits; n++) {
+		double x = modulation * sin(2 * M_PI * hz * (double)n / rate);
+		i1 += x - y;
+		i2 += i1 - y;
+		y = i2 >= 0 ? 1.0 : -1.0;
+		if (y > 0) {
+			ch[n / 8] |= (unsigned char)(1u << (n % 8));
+		}
+	}
+	FILE *f = fopen(path, "wb");
+	if (!f) {
+		fprintf(rep, "bench: cannot write %s\n", path);
+		exit(2);
+	}
+	fwrite(head, 1, sizeof(head), f);
+	for (uint64_t b = 0; b < blocks; b++) {
+		for (int c = 0; c < 2; c++) { // the same stream on both channels
+			fwrite(ch + b * block, 1, block, f);
+		}
+	}
+	fclose(f);
+	free(ch);
+}
+
+typedef struct {
+	double amp;	  // fitted, of full scale
+	double peak;  // largest sample, of full scale
+	long clipped; // samples at the clamp
+} dsd_result_t;
+
+static dsd_result_t dsd_measure(const char *dir, int multiple, double hz, double modulation) {
+	char path[600];
+	snprintf(path, sizeof(path), "%s/audiobench.dsf", dir);
+	write_dsf(path, 44100u * (uint32_t)multiple, 0.3, hz, modulation);
+	dsd_file_t *d = dsd_open(path);
+	dsd_result_t r = {0};
+	if (!d || !dsd_to_pcm(d)) {
+		fprintf(rep, "bench: dsd_open/dsd_to_pcm failed\n");
+		exit(2);
+	}
+	uint64_t total = dsd_total_frames(d);
+	int32_t *pcm = must(sizeof(int32_t) * 2 * (size_t)total);
+	uint64_t got = dsd_read(d, total, pcm);
+	dsd_close(d);
+	unlink(path);
+	double *y = must(sizeof(double) * (size_t)got);
+	chan_s32(pcm, (long)got, 2, 0, y);
+	long from = (long)got / 5;
+	r.amp = fit_sine(y, from, (long)got, hz, 176400).amp;
+	int32_t top = 0;
+	for (long i = from; i < (long)got; i++) {
+		int32_t v = pcm[i * 2] < 0 ? -pcm[i * 2] : pcm[i * 2];
+		top = v > top ? v : top;
+	}
+	r.peak = top / FS32;
+	// The clamp sits at full scale less the step of the filter's sums: a peak
+	// that close to full scale is the clamp, and every sample at it was cut.
+	if (top > (int32_t)(FS32 - 65536.0 - 1)) {
+		for (long i = from; i < (long)got; i++) {
+			r.clipped += (pcm[i * 2] == top || pcm[i * 2] == -top);
+		}
+	}
+	free(pcm), free(y);
+	return r;
+}
+
+static void test_dsd(const char *dir) {
+	out("\nA10 — DSD a PCM: margen sobre el 0 dB de SACD (50 %% de modulación), DSD64, 1 kHz\n");
+	dsd_result_t full = dsd_measure(dir, 64, 1000, 0.5);
+	out("    0 dB SACD: seno a %.2f dBFS, pico %.2f dBFS, %ld muestras en el tope\n", db(full.amp), db(full.peak),
+		full.clipped);
+	check("A10.margen", "margen sobre el 0 dB de SACD antes del tope", -db(full.amp), "dB", 3.0, false);
+	dsd_result_t over = dsd_measure(dir, 64, 1000, 0.6);
+	out("    +1.6 dB SACD: seno a %.2f dBFS, %ld muestras en el tope\n", db(over.amp), over.clipped);
+	check("A10.recortes", "muestras recortadas con +1.6 dB sobre el 0 dB de SACD", (double)over.clipped, "muestras", 0,
+		  true);
+
+	out("\nA4 — DSD512 a PCM por los jacks: caída a 20 kHz contra 1 kHz (25 %% de modulación)\n");
+	dsd_result_t k1 = dsd_measure(dir, 512, 1000, 0.25);
+	dsd_result_t k20 = dsd_measure(dir, 512, 20000, 0.25);
+	double droop = db(k20.amp / k1.amp);
+	out("    1 kHz %.2f dBFS, 20 kHz %.2f dBFS\n", db(k1.amp), db(k20.amp));
+	check("A4.caida20k", "caída a 20 kHz", fabs(droop), "dB", 0.1, true);
+}
+
+// ---------------------------------------------------------------------------
+// The known failures
+// ---------------------------------------------------------------------------
+
+#define MAX_KNOWN 64
+static char known[MAX_KNOWN][40];
+static int nknown;
+
+static void load_known(const char *path) {
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		return;
+	}
+	char line[256];
+	while (fgets(line, sizeof(line), f) && nknown < MAX_KNOWN) {
+		char *p = line;
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '#' || *p == '\n' || *p == 0) {
+			continue;
+		}
+		size_t n = strcspn(p, " \t\n#");
+		if (n >= sizeof(known[0])) {
+			n = sizeof(known[0]) - 1;
+		}
+		memcpy(known[nknown], p, n);
+		known[nknown][n] = 0;
+		nknown++;
+	}
+	fclose(f);
+}
+
+static bool is_known(const char *id) {
+	for (int i = 0; i < nknown; i++) {
+		if (strcmp(known[i], id) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// ---------------------------------------------------------------------------
+// --senales: the signals as WAV files, to listen to or to play in the simulator
+// ---------------------------------------------------------------------------
+
+static void wav_header(FILE *f, int rate, int bits, uint32_t data_bytes) {
+	unsigned char h[44] = {0};
+	memcpy(h, "RIFF", 4);
+	put32(h + 4, 36 + data_bytes);
+	memcpy(h + 8, "WAVEfmt ", 8);
+	put32(h + 16, 16);
+	h[20] = 1;
+	h[22] = 2;
+	put32(h + 24, (uint32_t)rate);
+	put32(h + 28, (uint32_t)(rate * 2 * bits / 8));
+	h[32] = (unsigned char)(2 * bits / 8);
+	h[34] = (unsigned char)bits;
+	memcpy(h + 36, "data", 4);
+	put32(h + 40, data_bytes);
+	fwrite(h, 1, sizeof(h), f);
+}
+
+static int write_signals(const char *dir) {
+	struct {
+		const char *name;
+		sig_t s;
+	} list[] = {
+		{"seno997-0dB", {.kind = SIG_SINE, .hz = 997, .dbfs = 0}},
+		{"seno997-20dB", {.kind = SIG_SINE, .hz = 997, .dbfs = -20}},
+		{"seno997-60dB", {.kind = SIG_SINE, .hz = 997, .dbfs = -60}},
+		{"multitono", {.kind = SIG_MULTITONE, .dbfs = -1}},
+		{"barrido", {.kind = SIG_SWEEP, .dbfs = -6, .seconds = 5.0}},
+		{"ruido", {.kind = SIG_NOISE, .dbfs = -12, .right = SIG_RIGHT_NOISE}},
+		{"silencio", {.kind = SIG_SILENCE}},
+		{"picos-entre-muestras", {.kind = SIG_ISP, .dbfs = -0.1}},
+	};
+	for (size_t k = 0; k < sizeof(list) / sizeof(list[0]); k++) {
+		for (int r = 0; r < NRATES; r++) {
+			for (int bits = 16; bits <= 24; bits += 8) {
+				char path[700];
+				snprintf(path, sizeof(path), "%s/%s-%dk-%dbit.wav", dir, list[k].name, RATES[r] / 1000, bits);
+				FILE *f = fopen(path, "wb");
+				if (!f) {
+					fprintf(stderr, "no se pudo escribir %s\n", path);
+					return 1;
+				}
+				long frames = 5L * RATES[r];
+				wav_header(f, RATES[r], bits, (uint32_t)(frames * 2 * bits / 8));
+				for (long i = 0; i < frames; i++) {
+					for (int c = 0; c < 2; c++) {
+						double v = sig_value(&list[k].s, c, i, RATES[r]);
+						if (bits == 16) {
+							int16_t x = sig_to_s16(v);
+							fwrite(&x, 2, 1, f);
+						} else {
+							int32_t x = sig_to_s24_in_32(v) / 256;
+							unsigned char p[3] = {(unsigned char)x, (unsigned char)(x >> 8), (unsigned char)(x >> 16)};
+							fwrite(p, 1, 3, f);
+						}
+					}
+				}
+				fclose(f);
+			}
+		}
+	}
+	printf("señales escritas en %s\n", dir);
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
+
+int main(int argc, char **argv) {
+	if (argc == 3 && strcmp(argv[1], "--senales") == 0) {
+		return write_signals(argv[2]);
+	}
+	const char *dir = argc > 1 ? argv[1] : "build_test";
+	const char *known_path = argc > 2 ? argv[2] : "tools/audiobench-conocidos.txt";
+	(void)fade_apply_s32; // copied out with the rest of the fade; the 16-bit one is what has an offset to find
+
+	// The modules talk on stdout and stderr (ReplayGain, eq rebuilds, the fade
+	// switch); the report keeps the real stdout and the chatter goes to a log.
+	char path[600];
+	rep = fdopen(dup(1), "w");
+	snprintf(path, sizeof(path), "%s/audiobench-modulos.log", dir);
+	if (!freopen(path, "w", stdout) || !freopen(path, "a", stderr)) {
+		fprintf(rep, "bench: cannot write %s\n", path);
+		return 2;
+	}
+	snprintf(path, sizeof(path), "%s/audiobench.txt", dir);
+	rep_file = fopen(path, "w");
+	load_known(known_path);
+
+	snprintf(path, sizeof(path), "%s/audiobench.ini", dir);
+	unlink(path);
+	config_init(path);
+	eq_init();
+
+	out("Banco de audio — código real de eq.c, replaygain.c, dsd.c y el fade de audio.c\n");
+	test_bitperfect();
+	test_eq_noise();
+	test_16bit_requant();
+	test_eq_response();
+	test_dc();
+	test_fade_steps();
+	test_crossfeed_centre();
+	test_clipping();
+	test_eq_click();
+	test_dsd(dir);
+
+	int pass = 0, known_fail = 0, new_fail = 0, fixed = 0;
+	for (int i = 0; i < nresults; i++) {
+		bool k = is_known(results[i].id);
+		if (results[i].pass) {
+			pass++;
+			fixed += k;
+		} else {
+			k ? known_fail++ : new_fail++;
+		}
+	}
+	out("\n%d pruebas: %d pasan, %d fallan y ya se sabía.\n", nresults, pass, known_fail);
+	for (int i = 0; i < nresults; i++) {
+		bool k = is_known(results[i].id);
+		if (!results[i].pass && !k) {
+			out("FALLO NUEVO: %s (%s)\n", results[i].id, results[i].what);
+		}
+		if (results[i].pass && k) {
+			out("ARREGLADO: %s ya pasa; quítalo de %s\n", results[i].id, known_path);
+		}
+	}
+	for (int i = 0; i < nknown; i++) {
+		bool seen = false;
+		for (int j = 0; j < nresults; j++) {
+			seen |= strcmp(known[i], results[j].id) == 0;
+		}
+		if (!seen) {
+			out("AVISO: %s está en %s pero no hay prueba con ese nombre\n", known[i], known_path);
+		}
+	}
+	snprintf(path, sizeof(path), "%s/audiobench.ini", dir);
+	unlink(path);
+	if (rep_file) {
+		fclose(rep_file);
+	}
+	fflush(rep);
+	return (new_fail || fixed) ? 1 : 0;
+}

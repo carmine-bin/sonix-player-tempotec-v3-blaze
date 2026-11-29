@@ -1,0 +1,25 @@
+# Fallos conocidos del banco de audio (tools/audiobench.c).
+#
+# Línea base del 28 nov 2026, rama motor-audio sobre 1.3.0.7-blaze: lo que el
+# código de hoy no cumple. Estas pruebas se reportan sin parar make test. Cuando
+# una pasa, el banco lo dice y su línea se borra de aquí: a partir de ese momento
+# volver a fallar rompe la compilación.
+#
+# Valores de la línea base entre paréntesis; las metas están en el banco.
+
+A1.ruido.44k        # biquads en float: −81 dBFS (EQ gráfico/shelf 25 Hz, seno a −1 dBFS)
+A1.ruido.96k        # −71 dBFS
+A1.ruido.192k       # −62 dBFS
+A1.respuesta        # 0.17 dB de desvío (shelf 25 Hz a 192 kHz)
+A2.ruido16          # pista de 16 bits con efectos sale a 16 bits sin dither: −101 dBFS agregados
+A3.dc.replaygain16  # truncado con >>: −0.5 LSB
+A3.dc.balance16     # −0.5 LSB
+A3.dc.fade16        # −0.48 LSB
+A4.caida20k         # DSD512 por jacks, CIC solo: −0.74 dB a 20 kHz
+A9.centro           # crossfeed: el centro varía 7.2 dB (valle de −7.2 dB cerca de 1 kHz)
+A10.margen          # DSD a PCM: el 0 dB de SACD ya toca el tope (margen 0 dB)
+A10.recortes        # +1.6 dB sobre el 0 dB de SACD: 15756 muestras recortadas en 0.24 s
+A15.escalon         # fade: una ganancia por periodo de 93 ms, saltos de hasta 8 dB
+A16.clic            # coeficientes cambian de golpe: −47 dBFS sobre 8 kHz al mover una banda
+A17.recortes        # soundfield ancho 2.00 recorta en seco
+recortes.isp        # A19: un shelf de agudos +6 dB convierte picos entre muestras en recortes

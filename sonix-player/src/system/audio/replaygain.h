@@ -33,9 +33,28 @@ replaygain_mode_t replaygain_mode(void);
 void replaygain_set_mode(replaygain_mode_t mode);
 
 // Called at each track change with what the tags said. Works out the gain once
-// and hands it to the audio thread; a file with no ReplayGain tags leaves
-// playback untouched, whatever the mode.
+// and hands it to the audio thread: the tag's figure plus the preamp, or, for a
+// file with no ReplayGain tags, the gain set for untagged files (0 dB, which
+// leaves it untouched, unless set otherwise). Opus files' R128 tags count as
+// ReplayGain (metadata.c converts them).
 void replaygain_load(const song_metadata_t *meta);
+
+// The two levels around the tags (A7), in tenths of a dB, saved to the config.
+// Rockbox, foobar2000 and Poweramp offer the same two; 0 dB is their default
+// and this one's. The preamp moves every tagged track by the same amount, to
+// taste or to sit beside other players' levels. The untagged gain is what a
+// file with no tags gets instead of nothing: mixed with tagged tracks, which
+// typically come down 6-9 dB, an untagged one otherwise plays several dB
+// louder than the rest. Neither applies with ReplayGain off.
+#define REPLAYGAIN_PREAMP_MIN (-60)
+#define REPLAYGAIN_PREAMP_MAX 60
+#define REPLAYGAIN_UNTAGGED_MIN (-150)
+#define REPLAYGAIN_UNTAGGED_MAX 0
+#define REPLAYGAIN_LEVEL_STEP 5
+int replaygain_preamp_tenths(void);
+void replaygain_set_preamp_tenths(int tenths); // clamped and snapped to the step
+int replaygain_untagged_tenths(void);
+void replaygain_set_untagged_tenths(int tenths);
 
 // What is being applied right now, in dB, and whether anything is. For the
 // interface to be able to say so.

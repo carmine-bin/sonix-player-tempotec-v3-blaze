@@ -162,6 +162,8 @@ static void neutral(void) {
 	balance_set_value(BALANCE_CENTRE);
 	balance_set_enabled(false);
 	replaygain_set_mode(REPLAYGAIN_OFF);
+	replaygain_set_preamp_tenths(0);
+	replaygain_set_untagged_tenths(0);
 	replaygain_load(NULL);
 	dsp_fade_set(false, 3);
 	dsp_reset();
@@ -776,6 +778,57 @@ static void test_crossfeed_centre(void) {
 }
 
 // ---------------------------------------------------------------------------
+// A7: ReplayGain's preamp and the gain for untagged files
+// ---------------------------------------------------------------------------
+
+// The gain the chain applies to a 997 Hz tone, in dB.
+static double applied_gain_db(void) {
+	int rate = 44100;
+	long frames = rate / 2;
+	sig_t s = {.kind = SIG_SINE, .hz = 997, .dbfs = -20};
+	int32_t *b = must(sizeof(int32_t) * 2 * frames);
+	double *y = must(sizeof(double) * frames);
+	sig_fill_s32(&s, b, frames, 2, rate, 0);
+	chan_s32(b, frames, 2, 0, y);
+	double in = fit_sine(y, 0, frames, 997, rate).amp;
+	run_s32(b, frames, 2, rate);
+	chan_s32(b, frames, 2, 0, y);
+	double g = db(fit_sine(y, 0, frames, 997, rate).amp / in);
+	free(b), free(y);
+	return g;
+}
+
+static void test_replaygain_levels(void) {
+	out("\nA7 — ReplayGain: preamp y ganancia para pistas sin etiqueta\n");
+	static song_metadata_t untagged;
+	memset(&untagged, 0, sizeof(untagged));
+
+	neutral();
+	replaygain_set_preamp_tenths(20);
+	replaygain_track(-6.0, 0.25);
+	double tagged = applied_gain_db();
+	out("    pista con −6 dB y preamp +2 dB: %+.3f dB\n", tagged);
+	check("A7.preamp", "desvío de la ganancia aplicada con preamp (esperado −4 dB)", fabs(tagged + 4.0), "dB", 0.01,
+		  true);
+
+	neutral();
+	replaygain_set_mode(REPLAYGAIN_TRACK);
+	replaygain_set_untagged_tenths(-80);
+	replaygain_load(&untagged);
+	double plain = applied_gain_db();
+	out("    pista sin etiqueta, ajuste −8 dB: %+.3f dB\n", plain);
+	check("A7.sin_etiqueta", "desvío de la ganancia aplicada sin etiqueta (esperado −8 dB)", fabs(plain + 8.0), "dB",
+		  0.01, true);
+
+	// At 0 dB, an untagged file is left exactly as it is.
+	neutral();
+	replaygain_set_mode(REPLAYGAIN_TRACK);
+	replaygain_load(&untagged);
+	check("A7.sin_etiqueta_0db", "con el ajuste en 0 dB, una pista sin etiqueta no se toca (ReplayGain activo)",
+		  replaygain_active() ? 1.0 : 0.0, "", 0, true);
+}
+
+// ---------------------------------------------------------------------------
 // A13: external sources through the same chain
 // ---------------------------------------------------------------------------
 
@@ -1217,6 +1270,7 @@ int main(int argc, char **argv) {
 	test_dc();
 	test_fade_steps();
 	test_crossfeed_centre();
+	test_replaygain_levels();
 	test_external();
 	test_clipping();
 	test_eq_click();

@@ -34,6 +34,8 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/decode/decode.h"
 #include "src/system/audio/replaygain.h"
+
+#include <stdlib.h>
 #include "src/system/core/config.h"
 #include "src/system/audio/usbaudio.h"
 #include "src/system/core/lang.h"
@@ -772,6 +774,20 @@ static void build_volume_limit_page(gui_config_t *cfg) {
 static lv_obj_t *rg_switch;
 static lv_obj_t *rg_card, *rg_pills;
 static lv_obj_t *rg_track_pill, *rg_album_pill, *rg_track_when_shuffled_pill;
+// The preamp and the untagged gain (replaygain.h): shown only while it is on.
+static lv_obj_t *rg_preamp_card, *rg_preamp_value, *rg_preamp_slider;
+static lv_obj_t *rg_untagged_card, *rg_untagged_value, *rg_untagged_slider;
+
+#define RG_PREAMP_STEPS ((REPLAYGAIN_PREAMP_MAX - REPLAYGAIN_PREAMP_MIN) / REPLAYGAIN_LEVEL_STEP + 1)
+#define RG_UNTAGGED_STEPS ((REPLAYGAIN_UNTAGGED_MAX - REPLAYGAIN_UNTAGGED_MIN) / REPLAYGAIN_LEVEL_STEP + 1)
+
+static void rg_level_text(lv_obj_t *label, int tenths) {
+	if (tenths == 0) {
+		lv_label_set_text(label, "0 dB");
+	} else {
+		lv_label_set_text_fmt(label, "%c%d.%d dB", tenths < 0 ? '-' : '+', abs(tenths) / 10, abs(tenths) % 10);
+	}
+}
 
 static void rg_refresh(void) {
 	if (!rg_switch) {
@@ -790,6 +806,12 @@ static void rg_refresh(void) {
 	settingsrow_pill_active(rg_track_pill, mode == REPLAYGAIN_TRACK);
 	settingsrow_pill_active(rg_album_pill, mode == REPLAYGAIN_ALBUM);
 	settingsrow_pill_active(rg_track_when_shuffled_pill, mode == REPLAYGAIN_TRACK_WHEN_SHUFFLED);
+	if (rg_preamp_card) {
+		lv_obj_set_hidden(rg_preamp_card, !on);
+		lv_obj_set_hidden(rg_untagged_card, !on);
+		rg_level_text(rg_preamp_value, replaygain_preamp_tenths());
+		rg_level_text(rg_untagged_value, replaygain_untagged_tenths());
+	}
 }
 
 // Whatever the setting becomes, the track already loaded has to be re-measured
@@ -809,6 +831,22 @@ static void rg_toggle_cb(lv_event_t *e) {
 						   : REPLAYGAIN_OFF);
 	rg_apply_to_loaded_track();
 	rg_refresh();
+}
+
+static void rg_preamp_cb(lv_event_t *e) {
+	(void)e;
+	replaygain_set_preamp_tenths(REPLAYGAIN_PREAMP_MIN +
+								 (int)lv_slider_get_value(rg_preamp_slider) * REPLAYGAIN_LEVEL_STEP);
+	rg_level_text(rg_preamp_value, replaygain_preamp_tenths());
+	rg_apply_to_loaded_track();
+}
+
+static void rg_untagged_cb(lv_event_t *e) {
+	(void)e;
+	replaygain_set_untagged_tenths(REPLAYGAIN_UNTAGGED_MIN +
+								   (int)lv_slider_get_value(rg_untagged_slider) * REPLAYGAIN_LEVEL_STEP);
+	rg_level_text(rg_untagged_value, replaygain_untagged_tenths());
+	rg_apply_to_loaded_track();
 }
 
 static void rg_pick_cb(lv_event_t *e) {
@@ -2025,6 +2063,14 @@ static void build_playback_page(gui_config_t *cfg) {
 	rg_track_pill = settingsrow_pill(rg_pills, "track", REPLAYGAIN_TRACK, rg_pick_cb);
 	rg_album_pill = settingsrow_pill(rg_pills, "albums", REPLAYGAIN_ALBUM, rg_pick_cb);
 	rg_track_when_shuffled_pill = settingsrow_pill(rg_pills, "track_when_shuffled", REPLAYGAIN_TRACK_WHEN_SHUFFLED, rg_pick_cb);
+	rg_preamp_card = settingsrow_slider(container, "musicsettings_replaygain_preamp", RG_PREAMP_STEPS, &rg_preamp_value,
+										&rg_preamp_slider, rg_preamp_cb);
+	lv_slider_set_value(rg_preamp_slider, (replaygain_preamp_tenths() - REPLAYGAIN_PREAMP_MIN) / REPLAYGAIN_LEVEL_STEP,
+						LV_ANIM_OFF);
+	rg_untagged_card = settingsrow_slider(container, "musicsettings_replaygain_untagged", RG_UNTAGGED_STEPS,
+										  &rg_untagged_value, &rg_untagged_slider, rg_untagged_cb);
+	lv_slider_set_value(rg_untagged_slider,
+						(replaygain_untagged_tenths() - REPLAYGAIN_UNTAGGED_MIN) / REPLAYGAIN_LEVEL_STEP, LV_ANIM_OFF);
 	rg_refresh();
 
 	// The fade at the two ends of a track: a page of its own because it carries

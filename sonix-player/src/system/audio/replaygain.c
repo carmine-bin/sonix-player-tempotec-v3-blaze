@@ -36,6 +36,38 @@ void replaygain_set_mode(replaygain_mode_t mode) {
 	config_save();
 }
 
+static int clamp_level(int tenths, int min, int max) {
+	if (tenths < min) {
+		tenths = min;
+	}
+	if (tenths > max) {
+		tenths = max;
+	}
+	int step = REPLAYGAIN_LEVEL_STEP;
+	return ((tenths < 0 ? tenths - step / 2 : tenths + step / 2) / step) * step;
+}
+
+int replaygain_preamp_tenths(void) {
+	return clamp_level((int)config_get_int("audio", "replaygain_preamp", 0), REPLAYGAIN_PREAMP_MIN,
+					   REPLAYGAIN_PREAMP_MAX);
+}
+
+void replaygain_set_preamp_tenths(int tenths) {
+	config_set_int("audio", "replaygain_preamp", clamp_level(tenths, REPLAYGAIN_PREAMP_MIN, REPLAYGAIN_PREAMP_MAX));
+	config_save();
+}
+
+int replaygain_untagged_tenths(void) {
+	return clamp_level((int)config_get_int("audio", "replaygain_untagged", 0), REPLAYGAIN_UNTAGGED_MIN,
+					   REPLAYGAIN_UNTAGGED_MAX);
+}
+
+void replaygain_set_untagged_tenths(int tenths) {
+	config_set_int("audio", "replaygain_untagged",
+				   clamp_level(tenths, REPLAYGAIN_UNTAGGED_MIN, REPLAYGAIN_UNTAGGED_MAX));
+	config_save();
+}
+
 void replaygain_load(const song_metadata_t *meta) {
 	replaygain_mode_t mode = replaygain_mode();
 
@@ -72,7 +104,16 @@ void replaygain_load(const song_metadata_t *meta) {
 		db = meta->album_gain_db;
 		peak = meta->album_peak;
 	} else {
-		return; // nothing to go on
+		// No tags: the gain set for untagged files, with no peak to go by
+		// (the chain's soft limiter is the guard then), or nothing at 0 dB.
+		db = replaygain_untagged_tenths() / 10.0;
+		peak = 0.0;
+		if (db == 0.0) {
+			return;
+		}
+	}
+	if (meta->has_track_gain || meta->has_album_gain) {
+		db += replaygain_preamp_tenths() / 10.0;
 	}
 
 	if (db > GAIN_MAX_DB) {
@@ -108,7 +149,11 @@ void replaygain_load(const song_metadata_t *meta) {
 	current_db = db;
 	active = (q != 32768);
 
-	printf("replaygain: %s %+.2f dB (peak %.4f)\n", mode == REPLAYGAIN_ALBUM ? "album" : "track", db, peak);
+	printf("replaygain: %s %+.2f dB (peak %.4f)\n",
+		   !meta->has_track_gain && !meta->has_album_gain ? "untagged"
+		   : mode == REPLAYGAIN_ALBUM					   ? "album"
+														   : "track",
+		   db, peak);
 }
 
 bool replaygain_active(void) { return active != 0 && !bypass; }

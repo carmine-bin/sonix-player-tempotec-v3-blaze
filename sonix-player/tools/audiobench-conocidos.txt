@@ -7,10 +7,6 @@
 #
 # Valores de la línea base entre paréntesis; las metas están en el banco.
 
-A1.ruido.44k        # biquads en float: −81 dBFS (EQ gráfico/shelf 25 Hz, seno a −1 dBFS)
-A1.ruido.96k        # −71 dBFS
-A1.ruido.192k       # −62 dBFS
-A1.respuesta        # 0.17 dB de desvío (shelf 25 Hz a 192 kHz)
 A2.ruido16          # pista de 16 bits con efectos sale a 16 bits sin dither: −101 dBFS agregados
 A3.dc.replaygain16  # truncado con >>: −0.5 LSB
 A3.dc.balance16     # −0.5 LSB

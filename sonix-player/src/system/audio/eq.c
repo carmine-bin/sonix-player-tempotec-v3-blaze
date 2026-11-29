@@ -1259,8 +1259,8 @@ void mseb_save(void) {
 #define EQ_MAX_CHANNELS 2
 
 typedef struct {
-	float b0, b1, b2, a1, a2; // normalized coefficients
-	float z1[EQ_MAX_CHANNELS], z2[EQ_MAX_CHANNELS]; // direct form II transposed state
+	double b0, b1, b2, a1, a2; // normalized coefficients
+	double z1[EQ_MAX_CHANNELS], z2[EQ_MAX_CHANNELS]; // direct form II transposed state
 } biquad_t;
 
 // The shapes a biquad can take. The first three serve MSEB and the graphic EQ;
@@ -1328,14 +1328,14 @@ static biquad_t chain[CHAIN_SLOTS];
 static bool chain_active[CHAIN_SLOTS];
 // The graphic equaliser and the parametric's headroom: what their samples are
 // scaled by right now, and where their boosts say it should sit.
-static float pregain = 1.0f;
-static float pregain_target = 1.0f;
+static double pregain = 1.0;
+static double pregain_target = 1.0;
 
 // MSEB's, which is a different thing computed a different way -- see the note
 // over mseb_auto_preamp_db(). Kept in dB as well because the settings page
 // reports it and because it can be positive.
-static float mseb_pregain = 1.0f;
-static float mseb_pregain_target = 1.0f;
+static double mseb_pregain = 1.0;
+static double mseb_pregain_target = 1.0;
 static float mseb_pregain_db;
 static unsigned built_version;
 static int built_rate;
@@ -1418,11 +1418,11 @@ static bool biquad_set_coeffs(biquad_t *f, int type, int freq, double gain_db, d
 		}
 	}
 
-	f->b0 = (float)(b0 / a0);
-	f->b1 = (float)(b1 / a0);
-	f->b2 = (float)(b2 / a0);
-	f->a1 = (float)(a1 / a0);
-	f->a2 = (float)(a2 / a0);
+	f->b0 = b0 / a0;
+	f->b1 = b1 / a0;
+	f->b2 = b2 / a0;
+	f->a1 = a1 / a0;
+	f->a2 = a2 / a0;
 	return true;
 }
 
@@ -1784,7 +1784,7 @@ static void filters_rebuild(int rate) {
 	// MSEB's own level, from its own bank. Its filters are the first thing the
 	// sample meets, and this is applied immediately in front of them.
 	mseb_pregain_db = mseb_auto_preamp_db(rate);
-	mseb_pregain_target = (float)pow(10.0, (double)mseb_pregain_db / 20.0);
+	mseb_pregain_target = pow(10.0, (double)mseb_pregain_db / 20.0);
 
 	// The anti-clip headroom (the stock's geq_pre_gain), for the graphic
 	// equaliser and the parametric. Not applied as a step: eq_process ramps the
@@ -1801,11 +1801,11 @@ static void filters_rebuild(int rate) {
 	double manual = peq_enabled ? (double)peq_preamp_tenths / 10.0 : 0.0;
 	double level_db = headroom_db(max_boost, manual);
 	// Whatever the two stages still leave over full scale comes off here, in
-	// front of the graphic equaliser and the parametric. The chain is float,
-	// so where in it the cut is made does not matter, only that it is made
+	// front of the graphic equaliser and the parametric. The chain is floating
+	// point, so where in it the cut is made does not matter, only that it is made
 	// before the output clamps.
 	double guard_db = clip_guard_db(rate, (double)mseb_pregain_db + level_db);
-	pregain_target = (float)pow(10.0, (level_db + guard_db) / 20.0);
+	pregain_target = pow(10.0, (level_db + guard_db) / 20.0);
 	if (rate_changed) {
 		pregain = pregain_target;
 		mseb_pregain = mseb_pregain_target;
@@ -1914,7 +1914,7 @@ int eq_auto_headroom_tenths(void) {
 // The chain runs over a block in passes of up to EQ_PASS_FRAMES frames. A pass
 // first works out the two pre-gains frame by frame, then runs the active
 // filters over every frame of the pass, two at a time, with their coefficients
-// and state held in locals and both channels together. Every sample goes through the same float
+// and state held in locals and both channels together. Every sample goes through the same
 // operations, in the same order, as it would one sample at a time through the
 // whole chain:
 //
@@ -1925,17 +1925,17 @@ int eq_auto_headroom_tenths(void) {
 // two is Sonix's and sits in front of the filters it is protecting.
 #define EQ_PASS_FRAMES 256
 
-static float pass_buf[EQ_PASS_FRAMES * EQ_MAX_CHANNELS]; // interleaved, as the block
-static float pass_mseb_gain[EQ_PASS_FRAMES];
-static float pass_gain[EQ_PASS_FRAMES];
+static double pass_buf[EQ_PASS_FRAMES * EQ_MAX_CHANNELS]; // interleaved, as the block
+static double pass_mseb_gain[EQ_PASS_FRAMES];
+static double pass_gain[EQ_PASS_FRAMES];
 
 // Direct form II transposed, one channel.
-static void biquad_run_mono(biquad_t *f, float *buf, int n) {
-	const float b0 = f->b0, b1 = f->b1, b2 = f->b2, a1 = f->a1, a2 = f->a2;
-	float z1 = f->z1[0], z2 = f->z2[0];
+static void biquad_run_mono(biquad_t *f, double *buf, int n) {
+	const double b0 = f->b0, b1 = f->b1, b2 = f->b2, a1 = f->a1, a2 = f->a2;
+	double z1 = f->z1[0], z2 = f->z2[0];
 	for (int i = 0; i < n; i++) {
-		float x = buf[i];
-		float y = b0 * x + z1;
+		double x = buf[i];
+		double y = b0 * x + z1;
 		z1 = b1 * x - a1 * y + z2;
 		z2 = b2 * x - a2 * y;
 		buf[i] = y;
@@ -1946,15 +1946,15 @@ static void biquad_run_mono(biquad_t *f, float *buf, int n) {
 
 // The same, on an interleaved stereo buffer. The two channels are independent
 // recursions, so the core works on one while the other waits for a result.
-static void biquad_run_stereo(biquad_t *f, float *buf, int n) {
-	const float b0 = f->b0, b1 = f->b1, b2 = f->b2, a1 = f->a1, a2 = f->a2;
-	float z1l = f->z1[0], z2l = f->z2[0];
-	float z1r = f->z1[1], z2r = f->z2[1];
+static void biquad_run_stereo(biquad_t *f, double *buf, int n) {
+	const double b0 = f->b0, b1 = f->b1, b2 = f->b2, a1 = f->a1, a2 = f->a2;
+	double z1l = f->z1[0], z2l = f->z2[0];
+	double z1r = f->z1[1], z2r = f->z2[1];
 	for (int i = 0; i < n; i++) {
-		float xl = buf[2 * i];
-		float xr = buf[2 * i + 1];
-		float yl = b0 * xl + z1l;
-		float yr = b0 * xr + z1r;
+		double xl = buf[2 * i];
+		double xr = buf[2 * i + 1];
+		double yl = b0 * xl + z1l;
+		double yr = b0 * xr + z1r;
 		z1l = b1 * xl - a1 * yl + z2l;
 		z1r = b1 * xr - a1 * yr + z2r;
 		z2l = b2 * xl - a2 * yl;
@@ -1972,17 +1972,17 @@ static void biquad_run_stereo(biquad_t *f, float *buf, int n) {
 // leaves `f` and goes straight into `g`. The operations on it are the ones the
 // two single walks make, in the same order -- only the loads and stores of the
 // buffer between them are gone.
-static void biquad_run_mono2(biquad_t *f, biquad_t *g, float *buf, int n) {
-	const float fb0 = f->b0, fb1 = f->b1, fb2 = f->b2, fa1 = f->a1, fa2 = f->a2;
-	const float gb0 = g->b0, gb1 = g->b1, gb2 = g->b2, ga1 = g->a1, ga2 = g->a2;
-	float fz1 = f->z1[0], fz2 = f->z2[0];
-	float gz1 = g->z1[0], gz2 = g->z2[0];
+static void biquad_run_mono2(biquad_t *f, biquad_t *g, double *buf, int n) {
+	const double fb0 = f->b0, fb1 = f->b1, fb2 = f->b2, fa1 = f->a1, fa2 = f->a2;
+	const double gb0 = g->b0, gb1 = g->b1, gb2 = g->b2, ga1 = g->a1, ga2 = g->a2;
+	double fz1 = f->z1[0], fz2 = f->z2[0];
+	double gz1 = g->z1[0], gz2 = g->z2[0];
 	for (int i = 0; i < n; i++) {
-		float x = buf[i];
-		float y = fb0 * x + fz1;
+		double x = buf[i];
+		double y = fb0 * x + fz1;
 		fz1 = fb1 * x - fa1 * y + fz2;
 		fz2 = fb2 * x - fa2 * y;
-		float w = gb0 * y + gz1;
+		double w = gb0 * y + gz1;
 		gz1 = gb1 * y - ga1 * w + gz2;
 		gz2 = gb2 * y - ga2 * w;
 		buf[i] = w;
@@ -1993,22 +1993,22 @@ static void biquad_run_mono2(biquad_t *f, biquad_t *g, float *buf, int n) {
 	g->z2[0] = gz2;
 }
 
-static void biquad_run_stereo2(biquad_t *f, biquad_t *g, float *buf, int n) {
-	const float fb0 = f->b0, fb1 = f->b1, fb2 = f->b2, fa1 = f->a1, fa2 = f->a2;
-	const float gb0 = g->b0, gb1 = g->b1, gb2 = g->b2, ga1 = g->a1, ga2 = g->a2;
-	float fz1l = f->z1[0], fz2l = f->z2[0], fz1r = f->z1[1], fz2r = f->z2[1];
-	float gz1l = g->z1[0], gz2l = g->z2[0], gz1r = g->z1[1], gz2r = g->z2[1];
+static void biquad_run_stereo2(biquad_t *f, biquad_t *g, double *buf, int n) {
+	const double fb0 = f->b0, fb1 = f->b1, fb2 = f->b2, fa1 = f->a1, fa2 = f->a2;
+	const double gb0 = g->b0, gb1 = g->b1, gb2 = g->b2, ga1 = g->a1, ga2 = g->a2;
+	double fz1l = f->z1[0], fz2l = f->z2[0], fz1r = f->z1[1], fz2r = f->z2[1];
+	double gz1l = g->z1[0], gz2l = g->z2[0], gz1r = g->z1[1], gz2r = g->z2[1];
 	for (int i = 0; i < n; i++) {
-		float xl = buf[2 * i];
-		float xr = buf[2 * i + 1];
-		float yl = fb0 * xl + fz1l;
-		float yr = fb0 * xr + fz1r;
+		double xl = buf[2 * i];
+		double xr = buf[2 * i + 1];
+		double yl = fb0 * xl + fz1l;
+		double yr = fb0 * xr + fz1r;
 		fz1l = fb1 * xl - fa1 * yl + fz2l;
 		fz1r = fb1 * xr - fa1 * yr + fz2r;
 		fz2l = fb2 * xl - fa2 * yl;
 		fz2r = fb2 * xr - fa2 * yr;
-		float wl = gb0 * yl + gz1l;
-		float wr = gb0 * yr + gz1r;
+		double wl = gb0 * yl + gz1l;
+		double wr = gb0 * yr + gz1r;
 		gz1l = gb1 * yl - ga1 * wl + gz2l;
 		gz1r = gb1 * yr - ga1 * wr + gz2r;
 		gz2l = gb2 * yl - ga2 * wl;
@@ -2027,7 +2027,7 @@ static void biquad_run_stereo2(biquad_t *f, biquad_t *g, float *buf, int n) {
 }
 
 // The active filters of slots [from, to), in slot order, two at a time.
-static void slots_run_pass(float *buf, int n, int channels, int from, int to) {
+static void slots_run_pass(double *buf, int n, int channels, int from, int to) {
 	biquad_t *held = NULL; // an active filter waiting for a second one
 	for (int b = from; b < to; b++) {
 		if (!chain_active[b]) {
@@ -2053,7 +2053,7 @@ static void slots_run_pass(float *buf, int n, int channels, int from, int to) {
 	}
 }
 
-static void gain_run_pass(float *buf, int n, int channels, const float *gain) {
+static void gain_run_pass(double *buf, int n, int channels, const double *gain) {
 	for (int i = 0; i < n; i++) {
 		for (int c = 0; c < channels; c++) {
 			buf[i * channels + c] = buf[i * channels + c] * gain[i];
@@ -2065,8 +2065,8 @@ static void gain_run_pass(float *buf, int n, int channels, const float *gain) {
 // exactly 1 is not applied: the product would be the sample itself. Only for
 // samples known not to be denormal -- converted from the decoder, or scaled
 // from those -- since an FPU that flushes denormals turns x * 1 into zero.
-static void gain_run_const(float *buf, int samples, float gain, bool skip_unity) {
-	if (skip_unity && gain == 1.0f) {
+static void gain_run_const(double *buf, int samples, double gain, bool skip_unity) {
+	if (skip_unity && gain == 1.0) {
 		return;
 	}
 	for (int i = 0; i < samples; i++) {
@@ -2088,7 +2088,7 @@ static bool slots_any_active(int from, int to) {
 // used -- so this is a Sonix choice and a deliberate difference: it changes
 // nothing about where the gain settles, only how it gets there, and without it
 // a moving slider crackles.
-static inline void pregain_glide(float step) {
+static inline void pregain_glide(double step) {
 	if (pregain < pregain_target) {
 		pregain += step;
 		if (pregain > pregain_target) {
@@ -2120,7 +2120,7 @@ static inline void pregain_glide(float step) {
 // Both pre-gains at their targets is the usual case -- they move only for the
 // few milliseconds after a setting changes -- and then every frame of the pass
 // would get the same two values: the pass takes them as constants.
-static void chain_run_pass(int n, int channels, float step) {
+static void chain_run_pass(int n, int channels, double step) {
 	if (pregain == pregain_target && mseb_pregain == mseb_pregain_target) {
 		bool mseb = slots_any_active(0, MSEB_FILTERS);
 		gain_run_const(pass_buf, n * channels, mseb_pregain, true);
@@ -2152,44 +2152,53 @@ static bool process_prepare(int frame_count, int channels, int sample_rate) {
 	}
 	// Switched on but with nothing to do: every band at 0 dB (a flat preset,
 	// or the PEQ on with its filters zeroed) and both pre-gains settled at
-	// unity. The pass would still turn every sample into a float and back --
+	// unity. The pass would still turn every sample into a double and back --
 	// two conversions, a clamp and a rounding per sample for an identical
-	// result, or worse than identical on the 32-bit path, where a float's 24
-	// bits of mantissa round off the bottom of a sample that uses more. Only
-	// once the gains have finished gliding, so a slider brought back to flat
-	// still lands smoothly.
-	if (!slots_any_active(0, CHAIN_SLOTS) && pregain == 1.0f && pregain_target == 1.0f && mseb_pregain == 1.0f &&
-		mseb_pregain_target == 1.0f) {
+	// result, and Direct and the bit-perfect checks of tools/audiobench.c ask
+	// for identical. Only once the gains have finished gliding, so a slider
+	// brought back to flat still lands smoothly.
+	if (!slots_any_active(0, CHAIN_SLOTS) && pregain == 1.0 && pregain_target == 1.0 && mseb_pregain == 1.0 &&
+		mseb_pregain_target == 1.0) {
 		return false;
 	}
 	return true;
 }
+
+// The chain runs in double on samples scaled to [-1, 1), whatever their
+// width: a 16-bit track following a 24-bit one finds the filters' state at the
+// same scale, and a double's 53 bits of mantissa keep the arithmetic noise
+// some 300 dB under full scale. In single precision (24 bits), as it was until
+// 1.3.0.7, the noise of a bass shelf or the 31 Hz band reached -62 dBFS at
+// 192 kHz, and the response of a low shelf strayed by 0.17 dB: poles that sit
+// close to the unit circle need the bits (A1 in tools/audiobench-conocidos).
+
+// Per-sample pregain step sized for a ~20 ms glide at this rate.
+static double glide_step(int sample_rate) { return 1.0 / ((double)sample_rate * 0.02); }
 
 void eq_process(short *frames, int frame_count, int channels, int sample_rate) {
 	if (!process_prepare(frame_count, channels, sample_rate)) {
 		return;
 	}
 
-	// Per-sample pregain step sized for a ~20 ms glide at this rate.
-	float step = 1.0f / ((float)sample_rate * 0.02f);
-
+	const double step = glide_step(sample_rate);
+	const double down = 1.0 / 32768.0;
 	for (int done = 0; done < frame_count; done += EQ_PASS_FRAMES) {
 		int n = frame_count - done < EQ_PASS_FRAMES ? frame_count - done : EQ_PASS_FRAMES;
 		short *in = frames + (size_t)done * channels;
 		int samples = n * channels;
 
 		for (int i = 0; i < samples; i++) {
-			pass_buf[i] = (float)in[i];
+			pass_buf[i] = (double)in[i] * down;
 		}
 		chain_run_pass(n, channels, step);
 		for (int i = 0; i < samples; i++) {
-			float x = pass_buf[i];
-			if (x > 32767.0f) {
-				x = 32767.0f;
-			} else if (x < -32768.0f) {
-				x = -32768.0f;
+			double x = pass_buf[i] * 32768.0;
+			if (x > 32767.0) {
+				x = 32767.0;
+			} else if (x < -32768.0) {
+				x = -32768.0;
 			}
-			in[i] = (short)(x >= 0 ? x + 0.5f : x - 0.5f);
+			in[i] = (short)(x >= 0 ? x + 0.5 : x - 0.5);
 		}
 	}
 }
@@ -2199,30 +2208,27 @@ void eq_process_s32(int32_t *frames, int frame_count, int channels, int sample_r
 		return;
 	}
 
-	float step = 1.0f / ((float)sample_rate * 0.02f);
-
-	// The filters run in the same float chain either width uses; the samples
-	// are scaled down to the 16-bit range on the way in and back up on the way
-	// out, so the coefficients' numeric range (and the shared z-state, when a
-	// 16-bit track follows a 24-bit one) behaves identically in both paths.
-	const float down = 1.0f / 65536.0f;
+	const double step = glide_step(sample_rate);
+	const double down = 1.0 / 2147483648.0;
 	for (int done = 0; done < frame_count; done += EQ_PASS_FRAMES) {
 		int n = frame_count - done < EQ_PASS_FRAMES ? frame_count - done : EQ_PASS_FRAMES;
 		int32_t *in = frames + (size_t)done * channels;
 		int samples = n * channels;
 
 		for (int i = 0; i < samples; i++) {
-			pass_buf[i] = (float)in[i] * down;
+			pass_buf[i] = (double)in[i] * down;
 		}
 		chain_run_pass(n, channels, step);
 		for (int i = 0; i < samples; i++) {
-			float x = pass_buf[i];
-			if (x > 32767.0f) {
-				x = 32767.0f;
-			} else if (x < -32768.0f) {
-				x = -32768.0f;
+			// Rounded to the nearest step, not truncated: truncation is an
+			// offset of half a step and a distortion that follows the signal.
+			double x = pass_buf[i] * 2147483648.0;
+			if (x > 2147483647.0) {
+				x = 2147483647.0;
+			} else if (x < -2147483648.0) {
+				x = -2147483648.0;
 			}
-			in[i] = (int32_t)(x * 65536.0f);
+			in[i] = (int32_t)(x >= 0 ? x + 0.5 : x - 0.5);
 		}
 	}
 }

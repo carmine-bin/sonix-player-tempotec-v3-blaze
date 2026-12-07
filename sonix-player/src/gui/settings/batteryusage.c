@@ -171,14 +171,7 @@ static int by_use_desc(const void *a, const void *b) {
 static void refresh(void) {
 	lv_obj_update_layout(batteryusage_screen);
 	int64_t now_ms = (int64_t)time(NULL) * 1000;
-	int64_t since = batterystats_since_ms();
-	float total_used = 0;
-	uint64_t off_ms = 0;
 	int last_level = -1;
-	for (int k = 0; k < BS_ITEM_COUNT; k++) {
-		s_sort_used[k] = 0;
-		s_sort_ms[k] = 0;
-	}
 
 	for (int i = 0; i < BS_HOURS; i++) {
 		int ago = BS_HOURS - 1 - i;
@@ -209,28 +202,28 @@ static void refresh(void) {
 		paint(level_bars[i], level > 0 ? level : 0, 100,
 			  h && h->cable ? lv_palette_main(LV_PALETTE_GREEN) : theme()->accent, LV_OPA_COVER);
 
-		int64_t recorded = 0;
 		for (int s = 0; s < SEGS; s++) {
 			uint32_t v = h ? h->ms[SEG_ITEMS[s]] : 0;
-			recorded += v;
 			paint(activity_bars[i * SEGS + s], v, BS_HOUR_MS, seg_color(s), SEG_OPA[s]);
 		}
-		if (h) {
-			for (int k = 0; k < BS_ITEM_COUNT; k++) {
-				float used = h->used[k] + h->pending[k];
-				s_sort_used[k] += used;
-				s_sort_ms[k] += h->ms[k];
-				total_used += used;
-			}
-		}
-		// Switched off: the part of the hour after the counting began that
-		// nothing was recorded in. A minute of slack for the tick's own lag.
-		if (since > 0) {
-			int64_t from = start > since ? start : since;
-			int64_t to = start + BS_HOUR_MS < now_ms ? start + BS_HOUR_MS : now_ms;
-			if (to - from > recorded + 60000) {
-				off_ms += (uint64_t)(to - from - recorded);
-			}
+	}
+
+	// Summary and per-item list: since the last charge, so the numbers match
+	// what the user actually got out of the current battery cycle.
+	const batterystats_charge_t *c = batterystats_since_charge();
+	float total_used = 0;
+	for (int k = 0; k < BS_ITEM_COUNT; k++) {
+		float used = c ? c->used[k] + c->pending[k] : 0.0f;
+		s_sort_used[k] = used;
+		s_sort_ms[k] = c ? c->ms[k] : 0;
+		total_used += used;
+	}
+	uint64_t off_ms = 0;
+	if (c && c->since_ms > 0 && now_ms > c->since_ms) {
+		uint64_t elapsed = (uint64_t)(now_ms - c->since_ms);
+		uint64_t recorded = c->ms[BS_SCREEN] + c->ms[BS_STANDBY] + c->ms[BS_SLEEP] + c->powered_ms;
+		if (elapsed > recorded + 60000) {
+			off_ms = elapsed - recorded;
 		}
 	}
 

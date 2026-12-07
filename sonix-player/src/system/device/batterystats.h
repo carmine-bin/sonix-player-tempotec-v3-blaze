@@ -46,6 +46,15 @@ typedef struct {
 	bool cable;					  // the device was on external power at some point
 } batterystats_hour_t;
 
+typedef struct {
+	int64_t since_ms;			  // wall-clock ms when the last charge ended (0 = none yet)
+	uint64_t ms[BS_ITEM_COUNT];	  // how long each item was active since last charge
+	uint64_t powered_ms;		  // wall time spent on external power since last charge (not off)
+	float used[BS_ITEM_COUNT];	  // % of the battery, from drops since last charge
+	float pending[BS_ITEM_COUNT]; // % by the model alone, since the last drop
+	int8_t start_level;			  // battery % when unplugged, -1 if unknown
+} batterystats_charge_t;
+
 // Reads back what was saved. Once, before the first tick.
 void batterystats_init(void);
 
@@ -65,6 +74,9 @@ void batterystats_save(void);
 // The hour `ago` hours before the current one (0 .. BS_HOURS-1), or NULL if
 // nothing was recorded in it.
 const batterystats_hour_t *batterystats_hour(int ago);
+
+// Cumulative usage since the last charge ended (or since counting started).
+const batterystats_charge_t *batterystats_since_charge(void);
 
 // Wall-clock ms from which the counting has been running: an hour with nothing
 // recorded after it was spent switched off, one before it is simply unknown.

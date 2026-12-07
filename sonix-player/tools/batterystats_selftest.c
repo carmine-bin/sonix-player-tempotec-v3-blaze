@@ -133,7 +133,8 @@ int main(void) {
 	}
 	assert(fabsf(after - settled - 1.0f) < 0.01f);
 
-	// On the cable: nothing charged to anyone, and the climb to 90 is no drop.
+	// On the cable: nothing charged to anyone, and the climb to 90 resets
+	// the since-last-charge counters when unplugged.
 	float plugged = total_used(-1);
 	fake_cable = true;
 	fake_level = 90;
@@ -143,6 +144,22 @@ int main(void) {
 	fake_cable = false;
 	awake(1, true);
 	assert(s_ref_level == 90 && s_ref_fresh);
+	const batterystats_charge_t *sc = batterystats_since_charge();
+	assert(sc->start_level == 90);
+	assert(sc->ms[BS_LOCAL] == 0 && fabsf(sc->used[BS_LOCAL]) < 0.001f);
+
+	// A brief cable plug without charging (no rise, <90%) must NOT reset
+	// the since-last-charge counters, and counts under powered_ms instead of off.
+	fake_level = 85;
+	awake(60, false);
+	uint64_t stb_before = batterystats_since_charge()->ms[BS_STANDBY];
+	assert(stb_before >= 60 * 1000);
+	fake_cable = true;
+	awake(30, true);
+	fake_cable = false;
+	awake(1, true);
+	assert(batterystats_since_charge()->ms[BS_STANDBY] == stb_before);
+	assert(batterystats_since_charge()->powered_ms == 30 * 1000);
 
 	// A track from the card to Bluetooth headphones: both items count the time.
 	uint32_t local_before = batterystats_hour(0)->ms[BS_LOCAL];
@@ -151,6 +168,20 @@ int main(void) {
 	awake(60, false);
 	assert(batterystats_hour(0)->ms[BS_BT_OUT] == 60 * 1000);
 	assert(batterystats_hour(0)->ms[BS_LOCAL] - local_before == 60 * 1000);
+	assert(batterystats_since_charge()->ms[BS_BT_OUT] == 60 * 1000);
+
+	// Powered-off charge: after a restart where the battery climbed from 85 to 99,
+	// the since-last-charge counters reset cleanly on the first battery reading.
+	s_ref_level = -1;
+	s_last_mono = 0;
+	fake_source = -1;
+	fake_bt_out = false;
+	fake_level = 99;
+	batterystats_tick(true);
+	awake(1, true);
+	assert(batterystats_since_charge()->start_level == 99);
+	assert(batterystats_since_charge()->ms[BS_BT_OUT] == 0);
+	assert(batterystats_since_charge()->powered_ms == 0);
 
 	printf("batterystats selftest: ok\n");
 	return 0;

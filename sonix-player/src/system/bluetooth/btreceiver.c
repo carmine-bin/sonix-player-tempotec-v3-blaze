@@ -8,13 +8,16 @@
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/led.h"
+#include "src/system/device/sysinfo.h"
 
 #include <alsa/asoundlib.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -330,8 +333,11 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 		return SESSION_OVER;
 	}
 
-	fprintf(stderr, "btreceiver: %s is sending %s %u Hz %u ch %u bit\n", mac, info.codec[0] ? info.codec : "?", rate,
-			channels, in_bits);
+	const sysinfo_model_t *model = sysinfo_model();
+	bool ldac_half_scale = !widen && in_bits == 32 && model && model->ak4493 && strcasestr(info.codec, "LDAC") != NULL;
+
+	fprintf(stderr, "btreceiver: %s is sending %s %u Hz %u ch %u bit%s\n", mac, info.codec[0] ? info.codec : "?", rate,
+			channels, in_bits, ldac_half_scale ? " (+6 dB LDAC scale fix)" : "");
 
 	// The PCM is open: whatever the last attempt complained about is over.
 	set_error(NULL);
@@ -437,6 +443,22 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 			}
 			out = wide;
 			out_bytes = (size_t)got * channels * sizeof(int32_t);
+		} else if (ldac_half_scale) {
+			// Blaze's stock libldacdec.so.1 scales float [-32768, +32767] by
+			// 32768.0f instead of 65536.0f when writing S32_LE, leaving LDAC
+			// exactly 6.02 dB quieter than every other A2DP codec. Restore
+			// full scale with saturation before silence detection and output.
+			int32_t *samples = chunk;
+			for (snd_pcm_sframes_t i = 0; i < got * (snd_pcm_sframes_t)channels; i++) {
+				int32_t v = samples[i];
+				if (v > (INT32_MAX / 2)) {
+					samples[i] = INT32_MAX;
+				} else if (v <= (INT32_MIN / 2)) {
+					samples[i] = INT32_MIN;
+				} else {
+					samples[i] = v * 2;
+				}
+			}
 		}
 		// A paused sender may go on sending frames of digital silence: every
 		// byte the same. Only frames that are not count as sound.

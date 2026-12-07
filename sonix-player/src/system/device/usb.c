@@ -1084,6 +1084,52 @@ static void *usb_thread(void *arg) {
 	return NULL;
 }
 
+static bool any_gadget_bound(void) {
+	DIR *dir = opendir("/sys/kernel/config/usb_gadget");
+	if (!dir) {
+		return false;
+	}
+	bool bound = false;
+	struct dirent *de;
+	while (!bound && (de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		char path[300];
+		snprintf(path, sizeof(path), "/sys/kernel/config/usb_gadget/%s/UDC", de->d_name);
+		char *content = read_file_content(path);
+		if (!content) {
+			continue;
+		}
+		content[strcspn(content, "\r\n")] = '\0';
+		bound = content[0] != '\0';
+		free(content);
+	}
+	closedir(dir);
+	return bound;
+}
+
+static bool charge_gadget_ours;
+
+void usb_charge_gadget_bind(void) {
+	if (access("/sys/kernel/config", F_OK) != 0) {
+		return;
+	}
+	if (any_gadget_bound()) {
+		return;
+	}
+	ensure_storage_gadget();
+	charge_gadget_ours = true;
+}
+
+void usb_charge_gadget_unbind(void) {
+	if (!charge_gadget_ours) {
+		return;
+	}
+	gadget_unbind();
+	charge_gadget_ours = false;
+}
+
 void usb_start(const char *device, const char *mount_point) {
 	if (!device || !device[0] || !mount_point || !mount_point[0]) {
 		fprintf(stderr, "usb: no card device/mount known; USB mode disabled\n");

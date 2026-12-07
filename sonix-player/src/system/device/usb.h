@@ -57,6 +57,13 @@ bool usb_vbus_present(void);
 void usb_suspend_prepare(void);
 void usb_resume_restore(void);
 
+// Binds an empty-medium storage gadget during the powered-off charging screen
+// (when no gadget is bound yet), so the UDC state can tell a wall charger from
+// a PC without exporting the microSD. Unbind leaves the controller free again
+// before power-off or normal boot (where ADB or usb_start() takes over).
+void usb_charge_gadget_bind(void);
+void usb_charge_gadget_unbind(void);
+
 // The product string: the model's name without the maker's
 const char *usb_product(void);
 

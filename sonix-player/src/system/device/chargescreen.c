@@ -36,6 +36,7 @@ bool chargescreen_mark(int mark) {
 #include "src/system/device/axpcharge.h"
 #include "src/system/device/bootlogo.h"
 #include "src/system/device/power.h"
+#include "src/system/device/usb.h"
 
 #define AXP_REG_STATUS1 0x00
 #define AXP_STATUS1_VBUS_GOOD 0x20
@@ -763,6 +764,13 @@ void chargescreen_run_if_wanted(void) {
 	font_open();
 	brightness = configured_brightness();
 	led(CHARGE_LED_RED);
+	// On models with cable charge policy (the Blaze), bind an empty gadget so
+	// axpcharge can tell a wall charger from a PC port while powered off.
+	bool bound_gadget = false;
+	if (axpcharge_cable_policy()) {
+		usb_charge_gadget_bind();
+		bound_gadget = true;
+	}
 	apply_charge_limit();
 
 	int keys = open_keys();
@@ -815,6 +823,9 @@ void chargescreen_run_if_wanted(void) {
 			if (keys >= 0) {
 				close(keys);
 			}
+			if (bound_gadget) {
+				usb_charge_gadget_unbind();
+			}
 			fb_close();
 			font_close();
 			return;
@@ -839,6 +850,9 @@ void chargescreen_run_if_wanted(void) {
 		} else if (now - gone_since >= CABLE_GONE_MS) {
 			printf("charge: the cable is out, powering off\n");
 			fflush(NULL);
+			if (bound_gadget) {
+				usb_charge_gadget_unbind();
+			}
 			chargescreen_mark(CHARGESCREEN_MARK_NONE);
 			led(CHARGE_LED_OFF);
 			dark();

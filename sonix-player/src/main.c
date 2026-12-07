@@ -2568,6 +2568,12 @@ int main(int argc, char **argv) {
 	config_init(config_file);
 	bootprof_mark("config_init");
 
+	// Which player this is: loaded before the charging screen too, so the
+	// Blaze's cable charge policy (axpcharge_cable_policy()) and bootlogo
+	// know the model while charging powered off.
+	sysinfo_load();
+	bootprof_mark("sysinfo_load");
+
 	// A start by the cable is the charging screen alone, until the power key is
 	// held: before anything else opens the display, the keys or the audio.
 	chargescreen_run_if_wanted();
@@ -2623,13 +2629,6 @@ int main(int argc, char **argv) {
 	// threads consult it on every press.
 	keymap_init();
 	bootprof_mark("clock, adb, headset, keymap");
-
-	// Which player this is. Before the display, because on the simulator the
-	// window opens at the panel size of the model named in the file; on the
-	// device the framebuffer answers that question itself and this is read for
-	// the update file's name, the converter's name and the serial number.
-	sysinfo_load();
-	bootprof_mark("sysinfo_load");
 
 	// The streaming services' application keys, and Qobuz with them. Before
 	// the GUI builds its pages, because the Qobuz page is drawn one way or

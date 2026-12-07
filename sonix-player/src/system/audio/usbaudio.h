@@ -37,6 +37,10 @@ bool usbaudio_init(void);
 // it rather than trusting the one at startup.
 bool usbaudio_ensure_dual(void);
 
+// Pins the USB-C port (FUSB302B or TCS1421) to sink while DAC mode owns it,
+// without touching it when it is already a sink.
+bool usbaudio_force_sink(void);
+
 // Looks for a USB sound card and points playback at it, or takes playback back
 // when it goes. Cheap: one readdir of /sys/class/sound, and it only acts when
 // what it finds has changed. Called from the same once-a-second poll that

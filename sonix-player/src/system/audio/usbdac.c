@@ -4,10 +4,12 @@
 
 #include "src/system/audio/alsa-controls.h"
 #include "src/system/audio/audio.h"
+#include "src/system/audio/usbaudio.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/device/axpcharge.h"
 #include "src/system/device/power.h"
+#include "src/system/device/sysinfo.h"
 #include "src/system/device/system.h"
 #include "src/system/device/usb.h"
 
@@ -295,6 +297,7 @@ static bool apply_dsd_native(const char *udc) {
 		return true;
 	}
 	write_file(GADGET "/UDC", "\n");
+	usleep(150 * 1000);
 	if (!write_file(GADGET "/UDC", udc)) {
 		set_error(tr("usbdac_bind_failed"), udc, strerror(errno));
 		return false;
@@ -309,11 +312,23 @@ static bool apply_dsd_native(const char *udc) {
 static bool gadget_build(void) {
 	char path[512];
 
+	// Pin the USB-C CC role to sink before binding, so a phone or dual-role
+	// laptop port negotiates as the USB host (matching stock's TCS1421 Sink).
+	usbaudio_force_sink();
+
+	// Ensure configfs is mounted even if usb_start() never ran (e.g. no card).
+	if (!path_exists("/sys/kernel/config/usb_gadget")) {
+		int rc = system("mount -t configfs none /sys/kernel/config 2>/dev/null");
+		(void)rc;
+	}
+
 	// Off the controller first: one controller takes one gadget, and a bound
 	// configuration cannot be changed. Neither write is required to succeed --
-	// the gadget may not exist, or may already be idle.
+	// the gadget may not exist, or may already be idle. Pause briefly so the
+	// host sees the D+ pull-up drop before the audio descriptors appear.
 	write_file("/sys/kernel/config/usb_gadget/adb_demo/UDC", "\n");
 	write_file(GADGET "/UDC", "\n");
+	usleep(150 * 1000);
 
 	if (!path_exists(GADGET)) {
 		if (mkdir(GADGET, 0755) != 0 && errno != EEXIST) {
@@ -346,12 +361,22 @@ static bool gadget_build(void) {
 	}
 
 	// 239/2/1: misc, common class, interface association -- how a composite
-	// audio device announces itself.
+	// audio device announces itself. Always write VID/PID explicitly: usb.c
+	// leaves mass-storage's 0x32BB:0x0101 in this same android0 gadget, and
+	// reusing that PID makes Windows/macOS/Android cache the wrong class driver
+	// after toggling DAC mode off and back on.
+	const sysinfo_model_t *model = sysinfo_model();
+	const char *vid = (model && model->dac_vid) ? model->dac_vid : "0x32BB";
+	const char *pid = (model && model->dac_pid) ? model->dac_pid : "0x0004";
+	const char *mfg = (model && model->dac_manufacturer) ? model->dac_manufacturer : "HiBy";
+
 	write_file(GADGET "/bDeviceClass", "239");
 	write_file(GADGET "/bDeviceSubClass", "2");
 	write_file(GADGET "/bDeviceProtocol", "1");
 	write_file(GADGET "/bcdUSB", "0x200");
 	write_file(GADGET "/bcdDevice", "0x100");
+	write_noted(GADGET "/idVendor", vid);
+	write_noted(GADGET "/idProduct", pid);
 
 	// No IN stream. The kernel defaults p_chmask to 3, which would declare a
 	// capture interface -- the device as a microphone -- that nothing here ever
@@ -370,7 +395,7 @@ static bool gadget_build(void) {
 
 	// The device's own name. Without these string descriptors a host has
 	// nothing to call the device but "Unknown USB Audio Device".
-	write_noted(GADGET "/strings/0x409/manufacturer", "HiBy");
+	write_noted(GADGET "/strings/0x409/manufacturer", mfg);
 	write_noted(GADGET "/strings/0x409/product", usb_product());
 	write_noted(GADGET "/strings/0x409/serialnumber", chip_serial());
 
@@ -453,6 +478,8 @@ static void gadget_teardown(void) {
 	write_file(GADGET "/UDC", "\n");
 	unlink_functions();
 	rmdir(UAC_FUNC);
+	// Let the host observe the disconnect before usb.c rebinds mass storage.
+	usleep(150 * 1000);
 }
 
 // ---------------------------------------------------------------------------

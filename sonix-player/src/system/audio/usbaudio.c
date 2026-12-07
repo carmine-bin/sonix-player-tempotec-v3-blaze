@@ -255,6 +255,18 @@ static void port_become_sink(void) {
 			ok ? "written, the other end can be the host" : "REFUSED");
 }
 
+bool usbaudio_force_sink(void) {
+	if (port_kind() == PORT_NONE) {
+		return false;
+	}
+	if (!port_is_dual()) {
+		return true;
+	}
+	bool ok = write_port_type("sink");
+	fprintf(stderr, "usbaudio: sink %s (DAC mode)\n", ok ? "written" : "REFUSED");
+	return ok;
+}
+
 // Allows the port to take a peripheral, and says whether it stuck.
 //
 // Written whenever the port is found not to be dual, not once at startup: the
@@ -644,6 +656,17 @@ static void arbitrate_port(bool audio_present) {
 
 	if (port_kind() == PORT_TCS1421) {
 		tcs1421_trace();
+	}
+
+	// While USB DAC mode owns the controller, keep the port pinned as a sink:
+	// switching back to dual/NormalDRP on an empty port or during a soft
+	// disconnect lets a phone or dual-role laptop negotiate this player as the
+	// host, so the DAC is never detected.
+	if (usb_dac_mode()) {
+		attached_at = 0;
+		empty_at = 0;
+		usbaudio_force_sink();
+		return;
 	}
 
 	if (audio_present) {

@@ -899,7 +899,9 @@ static void take_card_back(const char *why) {
 // The watcher's own export and restore, under the same lock.
 static void locked_export(void) {
 	pthread_mutex_lock(&storage_lock);
-	storage_export();
+	if (!dac_owns_usb && !usbaudio_active()) {
+		storage_export();
+	}
 	pthread_mutex_unlock(&storage_lock);
 }
 
@@ -954,6 +956,13 @@ static void *usb_thread(void *arg) {
 		// the CPU every second for the whole night.
 		sleep(power_screen_is_on() ? POLL_SECONDS : POLL_SECONDS_STANDBY);
 
+		// Re-check after sleeping: DAC mode or an external USB audio device
+		// may have taken the controller while this thread was asleep, and
+		// falling through would unbind, rebind, or export over its gadget.
+		if (dac_owns_usb || usbaudio_active()) {
+			continue;
+		}
+
 		// The controller changed hands since the last look: whatever was
 		// known about the cable belongs to the gadget before. And a card
 		// taken back by DAC mode or ADB is not exported any more, whatever
@@ -965,6 +974,7 @@ static void *usb_thread(void *arg) {
 			seen_owner = owner;
 			await_unplug = false;
 			said_adb = false;
+			parked = false;
 		}
 		if (exported && !storage_active) {
 			exported = false;

@@ -4,6 +4,7 @@ sonix-player/sonix_player
 sonix-player/sonix_player_debug
 sonix-player/sonix_player_host
 sonix-player/sonix_launch
+sonix-player/dmrd
 
 sonix-player/build_target
 sonix-player/build_host
@@ -40,6 +41,7 @@ sonix-packer/sonix_player
 sonix-packer/r3proii_original.upt
 sonix-packer/r1_original.upt
 sonix-packer/sonix_launch
+sonix-packer/dmrd
 
 sonix-player/sonix_charge
 sonix-packer/sonix_charge

@@ -63,6 +63,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
 LAUNCH_BIN="$SCRIPT_DIR/sonix_launch"
+DMRD_BIN="$SCRIPT_DIR/dmrd"
 
 # Kernels to install, one per model folder name: kernel/xImage-R3PII and so on.
 # Not under assets/, which is copied into the rootfs.
@@ -354,6 +355,13 @@ if [ -f "$LAUNCH_BIN" ]; then
 else
 	warn "sonix_launch is not next to this script: the launcher keeps its shell for the whole session."
 fi
+if [ -f "$DMRD_BIN" ]; then
+	ELF_HEAD="$(od -An -tx1 -N20 "$DMRD_BIN" | tr -d ' \n')"
+	[ "${ELF_HEAD:0:12}" = "7f454c460101" ] && [ "${ELF_HEAD:32:8}" = "02000800" ] ||
+		die "dmrd is not a 32-bit little-endian MIPS executable.
+	  Build it with \`make target\` (or \`make dmrd\`) in sonix-player."
+	say "    dmrd:    dmrd, $(get_size "$DMRD_BIN") bytes"
+fi
 say ""
 
 # ==========================================================================
@@ -506,6 +514,17 @@ build_one() {
 	fi
 
 	# ==========================================================================
+	# 5d. dmrd (clean UPnP/DLNA renderer)
+	# ==========================================================================
+	if [ -f "$DMRD_BIN" ]; then
+		step "[$MODEL_NAME] installing clean dmrd"
+		cp -f "$DMRD_BIN" "$SQUASH_DIR/usr/bin/dmrd"
+		chmod 755 "$SQUASH_DIR/usr/bin/dmrd"
+		say "    usr/bin/dmrd installed (755)"
+		say ""
+	fi
+
+	# ==========================================================================
 	# 5. The overlay
 	# ==========================================================================
 	step "[$MODEL_NAME] copying the overlay onto the root of the rootfs"
@@ -651,6 +670,17 @@ build_one() {
 	  left as it is, and sonix_launch not installed."
 			fi
 		fi
+		say ""
+	fi
+
+	# ==========================================================================
+	# 5d. dmrd (clean UPnP/DLNA renderer)
+	# ==========================================================================
+	if [ -f "$DMRD_BIN" ]; then
+		step "[$MODEL_NAME] installing clean dmrd"
+		cp -f "$DMRD_BIN" "$SQUASH_DIR/usr/bin/dmrd"
+		chmod 755 "$SQUASH_DIR/usr/bin/dmrd"
+		say "    usr/bin/dmrd installed (755)"
 		say ""
 	fi
 

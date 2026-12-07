@@ -5,6 +5,8 @@ HOST_BIN = sonix_player_host
 TARGET_BIN = sonix_player
 # Built from launcher/, see "sonix_launch" below.
 LAUNCH_BIN = sonix_launch
+# Built from dmrd/, see "dmrd" below.
+DMRD_BIN = dmrd
 
 # The unstripped copy of the target binary, kept beside the stripped one.
 #
@@ -354,7 +356,7 @@ build_host/lvgl/%.o: $(LVGL_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(HOST_CFLAGS) -c $< -o $@
 
-target: $(TARGET_BIN) $(LAUNCH_BIN) compile_commands.json
+target: $(TARGET_BIN) $(LAUNCH_BIN) $(DMRD_BIN) compile_commands.json
 
 $(TARGET_BIN): $(TARGET_OBJS) $(PANEL_WIDTH_STAMP)
 	$(TARGET_LD) -o $@ $(TARGET_OBJS) $(TARGET_LDFLAGS)
@@ -380,6 +382,24 @@ $(LAUNCH_BIN): launcher/sonix_launch.c $(CROSS_CC)
 	$(CROSS_CC) $(LAUNCH_CFLAGS) -o $@ $<
 	@if [ -x "$(CROSS_STRIP)" ]; then $(CROSS_STRIP) $@; fi
 	@echo "sonix_launch: $$(wc -c < $@) bytes"
+
+# ---------------------------------------------------------------------------
+# dmrd
+#
+# Clean UPnP AV MediaRenderer replacing the stock HiBy binary (dmrd/dmrd.c).
+# Linked only against glibc 2.22 + libpthread so it has no libupnp dependency
+# and passes the same glibc ABI check as sonix_player.
+# ---------------------------------------------------------------------------
+
+DMRD_CFLAGS = -Os -Wall -Wextra -D_FILE_OFFSET_BITS=64 -march=mips32r2 -mno-madd4 -mplt \
+			  -ffunction-sections -fdata-sections -include src/system/core/glibc_compat.h
+DMRD_LDFLAGS = -Wl,--gc-sections -lpthread
+
+$(DMRD_BIN): renderer/dmrd.c $(CROSS_CC)
+	$(CROSS_CC) $(DMRD_CFLAGS) -o $@ $< $(DMRD_LDFLAGS)
+	@$(MAKE) --no-print-directory check-abi-bin ABI_BIN=$@
+	@if [ -x "$(CROSS_STRIP)" ]; then $(CROSS_STRIP) $@; fi
+	@echo "dmrd: $$(wc -c < $@) bytes"
 
 # ---------------------------------------------------------------------------
 # Splitting the link output in two
@@ -425,30 +445,34 @@ CROSS_READELF ?= $(ROCKBOX_TOOLCHAIN_DIR)/bin/mipsel-rockbox-linux-gnu-readelf
 DEVICE_GLIBC_MAJOR = 2
 DEVICE_GLIBC_MINOR = 22
 
-.PHONY: check-abi
+.PHONY: check-abi check-abi-bin
 check-abi:
+	@$(MAKE) --no-print-directory check-abi-bin ABI_BIN=$(TARGET_BIN)
+
+check-abi-bin:
 	@if [ ! -x "$(CROSS_READELF)" ]; then \
 		echo "check-abi: $(CROSS_READELF) is not there, check skipped"; \
 		exit 0; \
 	fi; \
-	bad=$$($(CROSS_READELF) --dyn-syms -W $(TARGET_BIN) 2>/dev/null \
+	bad=$$($(CROSS_READELF) --dyn-syms -W $(ABI_BIN) 2>/dev/null \
 		| awk '{ for (i = 1; i <= NF; i++) if (match($$i, /@GLIBC_[0-9.]+$$/)) { \
 			ver = substr($$i, RSTART + 7); n = split(ver, v, "."); \
 			if (v[1] > $(DEVICE_GLIBC_MAJOR) || (v[1] == $(DEVICE_GLIBC_MAJOR) && v[2] > $(DEVICE_GLIBC_MINOR))) print "  " $$i; \
 		} }' | sort -u); \
 	if [ -n "$$bad" ]; then \
 		echo ""; \
-		echo "*** ERROR: the binary asks for symbols the device does not have."; \
+		echo "*** ERROR: $(ABI_BIN) asks for symbols the device does not have."; \
 		echo "*** The device has glibc $(DEVICE_GLIBC_MAJOR).$(DEVICE_GLIBC_MINOR); these want more:"; \
 		echo "$$bad"; \
 		echo ""; \
-		echo "*** As it stands the binary DOES NOT START, and the device boot loops."; \
+		echo "*** As it stands the binary DOES NOT START."; \
 		echo "*** Add a .symver in src/system/core/glibc_compat.h, which explains how."; \
 		echo ""; \
-		rm -f $(TARGET_BIN) $(TARGET_DEBUG_BIN); \
+		rm -f $(ABI_BIN); \
+		if [ "$(ABI_BIN)" = "$(TARGET_BIN)" ]; then rm -f $(TARGET_DEBUG_BIN); fi; \
 		exit 1; \
 	fi; \
-	echo "check-abi: no symbol beyond glibc $(DEVICE_GLIBC_MAJOR).$(DEVICE_GLIBC_MINOR)."
+	echo "check-abi ($(ABI_BIN)): no symbol beyond glibc $(DEVICE_GLIBC_MAJOR).$(DEVICE_GLIBC_MINOR)."
 
 # The host self-checks in tools/*_selftest.c, built straight from the sources
 # with plain gcc: no SDL, no bundled libraries, nothing from make host. Each
@@ -474,6 +498,11 @@ test:
 	$(CC) -O2 -Wall -I. tools/direct_selftest.c src/system/audio/eq.c src/system/audio/replaygain.c \
 		src/system/core/config.c -lpthread -lm -o $(TEST_DIR)/direct_selftest
 	$(TEST_DIR)/direct_selftest $(TEST_DIR) > $(TEST_DIR)/direct_selftest.log 2>&1
+	$(CC) -O2 -Wall -I. tools/usbdac_selftest.c -o $(TEST_DIR)/usbdac_selftest
+	$(TEST_DIR)/usbdac_selftest $(TEST_DIR)
+	$(CC) -O2 -Wall -Wextra -I. renderer/dmrd.c -lpthread -o $(TEST_DIR)/dmrd_host
+	$(CC) -O2 -Wall -I. tools/http_stream_selftest.c src/system/net/http.c -lpthread -o $(TEST_DIR)/http_stream_selftest
+	python3 tools/dlna_selftest.py $(TEST_DIR)/dmrd_host $(TEST_DIR)/http_stream_selftest
 	@echo "test: all self-checks passed."
 
 # The flags every target object was compiled with, the optimisation levels
@@ -504,7 +533,7 @@ compile_commands.json:
 	@python3 generate_compile_commands.py
 
 clean:
-	rm -rf build_host build_target build_gen $(TEST_DIR) $(HOST_BIN) $(TARGET_BIN) $(TARGET_DEBUG_BIN) $(LAUNCH_BIN) compile_commands.json compile_flags.txt
+	rm -rf build_host build_target build_gen $(TEST_DIR) $(HOST_BIN) $(TARGET_BIN) $(TARGET_DEBUG_BIN) $(LAUNCH_BIN) $(DMRD_BIN) compile_commands.json compile_flags.txt
 
 # The bundled libraries and their extracted sources. The downloaded tarballs stay.
 .PHONY: libs-clean

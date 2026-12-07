@@ -892,11 +892,12 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	char request[2600];
 	int n = snprintf(request, sizeof(request),
-					 "GET %s HTTP/1.0\r\n" // 1.0: no chunking, no keep-alive to argue about
+					 "GET %s HTTP/1.1\r\n"
 					 "Host: %s\r\n"
 					 "User-Agent: " HTTP_USER_AGENT "\r\n"
 					 "Icy-MetaData: 1\r\n"
 					 "Accept: */*\r\n"
+					 "Connection: close\r\n"
 					 "\r\n",
 					 u.path, host_header);
 	// As above: snprintf returns what it would have written, not what it did.
@@ -926,11 +927,17 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	header_value(headers, "Content-Type", st->content_type, sizeof(st->content_type));
 
-	// The length, when the server states one. A radio station never does (it
-	// does not end), a downloaded file does: this is what turns an endless
-	// spinner into a progress bar.
+	char encoding[64];
+	st->chunked = header_value(headers, "Transfer-Encoding", encoding, sizeof(encoding)) &&
+				  strcasestr(encoding, "chunked") != NULL;
+	st->chunk_eof = false;
+	st->chunk_left = 0;
+	st->chunk_need_crlf = false;
+
+	// The length, when the server states one (ignored when chunked, RFC 7230).
+	// A radio station or live transcoded DLNA stream never sends one.
 	char length_text[32];
-	st->content_length = header_value(headers, "Content-Length", length_text, sizeof(length_text))
+	st->content_length = (!st->chunked && header_value(headers, "Content-Length", length_text, sizeof(length_text)))
 							 ? strtol(length_text, NULL, 10)
 							 : 0;
 
@@ -1072,25 +1079,104 @@ static bool consume_metadata(http_stream_t *st) {
 	return true;
 }
 
+// Reads up to `len` raw bytes (lead buffer first, then socket).
+static int read_raw_some(http_stream_t *st, void *buf, int len) {
+	if (st->lead_pos < st->lead_len) {
+		int take = st->lead_len - st->lead_pos;
+		if (take > len) {
+			take = len;
+		}
+		memcpy(buf, st->lead + st->lead_pos, (size_t)take);
+		st->lead_pos += take;
+		return take;
+	}
+	conn_t c = stream_conn(st);
+	int n = conn_read(&c, buf, (size_t)len);
+	return n < 0 ? -1 : n;
+}
+
+// Reads one CRLF-terminated line (without terminator) from the raw stream.
+static bool read_raw_line(http_stream_t *st, char *out, size_t out_size) {
+	size_t n = 0;
+	for (;;) {
+		char c;
+		if (!read_raw(st, &c, 1)) {
+			return false;
+		}
+		if (c == '\n') {
+			while (n > 0 && out[n - 1] == '\r') {
+				n--;
+			}
+			out[n] = '\0';
+			return true;
+		}
+		if (n + 1 < out_size) {
+			out[n++] = c;
+		}
+	}
+}
+
+// Reads up to `len` body bytes, stripping Transfer-Encoding: chunked framing
+// when present. Returns >0 bytes, 0 at clean EOF, or -1 on error/truncation.
+static int read_body_some(http_stream_t *st, void *buf, int len) {
+	if (!st->chunked) {
+		return read_raw_some(st, buf, len);
+	}
+	if (st->chunk_eof) {
+		return 0;
+	}
+	while (st->chunk_left == 0) {
+		char line[64];
+		if (st->chunk_need_crlf) {
+			if (!read_raw_line(st, line, sizeof(line))) {
+				return -1;
+			}
+			st->chunk_need_crlf = false;
+		}
+		if (!read_raw_line(st, line, sizeof(line))) {
+			return -1;
+		}
+		char *semi = strchr(line, ';');
+		if (semi) {
+			*semi = '\0';
+		}
+		char *p = line;
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '\0') {
+			return -1;
+		}
+		char *end = NULL;
+		long sz = strtol(p, &end, 16);
+		if (end == p || sz < 0) {
+			return -1;
+		}
+		if (sz == 0) {
+			st->chunk_eof = true;
+			return 0;
+		}
+		st->chunk_left = sz;
+		st->chunk_need_crlf = true;
+	}
+
+	int want = (long)len > st->chunk_left ? (int)st->chunk_left : len;
+	int n = read_raw_some(st, buf, want);
+	if (n <= 0) {
+		return -1; // EOF or error mid-chunk
+	}
+	st->chunk_left -= n;
+	return n;
+}
+
 int http_stream_read(http_stream_t *st, void *buf, int len) {
 	if (!st || st->fd < 0 || len <= 0) {
 		return -1;
 	}
 
-	// Without ICY metadata every byte on the socket is audio.
+	// Without ICY metadata every body byte is audio.
 	if (st->icy_metaint <= 0) {
-		if (st->lead_pos < st->lead_len) {
-			int take = st->lead_len - st->lead_pos;
-			if (take > len) {
-				take = len;
-			}
-			memcpy(buf, st->lead + st->lead_pos, (size_t)take);
-			st->lead_pos += take;
-			return take;
-		}
-		conn_t c = stream_conn(st);
-		int n = conn_read(&c, buf, (size_t)len);
-		return n < 0 ? -1 : n;
+		return read_body_some(st, buf, len);
 	}
 
 	// With it, hand back at most what is left before the next metadata block.
@@ -1102,22 +1188,9 @@ int http_stream_read(http_stream_t *st, void *buf, int len) {
 	}
 
 	int want = len < st->meta_countdown ? len : st->meta_countdown;
-
-	int got = 0;
-	if (st->lead_pos < st->lead_len) {
-		got = st->lead_len - st->lead_pos;
-		if (got > want) {
-			got = want;
-		}
-		memcpy(buf, st->lead + st->lead_pos, (size_t)got);
-		st->lead_pos += got;
-	} else {
-		conn_t c = stream_conn(st);
-		int n = conn_read(&c, buf, (size_t)want);
-		if (n <= 0) {
-			return n == 0 ? 0 : -1;
-		}
-		got = n;
+	int got = read_body_some(st, buf, want);
+	if (got <= 0) {
+		return got == 0 ? 0 : -1;
 	}
 
 	st->meta_countdown -= got;

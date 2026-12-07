@@ -90,6 +90,15 @@ static void hide_receiver(void) {
 // system/dlna.c collects them on a network thread and leaves them in a queue;
 // this is the only place playback is touched from.
 
+static audio_status_t reported_status = AUDIO_STATUS_STOPPED;
+static uint32_t claim_started_ms;
+static bool claim_seen_playing;
+
+// How long after handing a track to audio we wait for it to actually enter
+// AUDIO_STATUS_PLAYING before concluding the decoder refused it and reporting
+// STOPPED to dmrd.
+#define CLAIM_START_TIMEOUT_MS 8000
+
 static void apply_command(const dlna_command_t *cmd) {
 	switch (cmd->kind) {
 	case DLNA_CMD_PLAY: {
@@ -102,7 +111,17 @@ static void apply_command(const dlna_command_t *cmd) {
 		if (cmd->position > 0.5) {
 			device_state_seek(cmd->position);
 		}
-		dlna_report_playing(cmd->path);
+		// Claim ownership without announcing PLAYING yet: pump_cb() announces
+		// PLAYING only once audio_get_status() confirms playback actually started.
+		dlna_claim_playback(cmd->path);
+		reported_status = AUDIO_STATUS_STOPPED;
+		claim_started_ms = lv_tick_get();
+		claim_seen_playing = false;
+		if (audio_get_status() == AUDIO_STATUS_PLAYING) {
+			reported_status = AUDIO_STATUS_PLAYING;
+			claim_seen_playing = true;
+			dlna_report_playing(cmd->path);
+		}
 		player_refresh_now_playing();
 		// The track comes from outside and was not asked for here, so showing
 		// the player is the only way to signal that something is happening.
@@ -114,15 +133,29 @@ static void apply_command(const dlna_command_t *cmd) {
 	case DLNA_CMD_PAUSE:
 		if (audio_get_status() == AUDIO_STATUS_PLAYING) {
 			player_key_play_pause();
+			reported_status = AUDIO_STATUS_PAUSED;
+			dlna_report_paused();
 		}
 		break;
-	case DLNA_CMD_RESUME:
-		if (audio_get_status() != AUDIO_STATUS_PLAYING) {
+	case DLNA_CMD_RESUME: {
+		audio_status_t st = audio_get_status();
+		if (st == AUDIO_STATUS_PAUSED) {
 			player_key_play_pause();
+			reported_status = AUDIO_STATUS_PLAYING;
+			dlna_report_playing(NULL);
+		} else if (st == AUDIO_STATUS_PLAYING) {
+			reported_status = AUDIO_STATUS_PLAYING;
+			dlna_report_playing(NULL);
+		} else {
+			reported_status = AUDIO_STATUS_STOPPED;
+			dlna_report_stopped();
 		}
 		break;
+	}
 	case DLNA_CMD_STOP:
 		device_state_stop();
+		reported_status = AUDIO_STATUS_STOPPED;
+		claim_seen_playing = false;
 		dlna_report_stopped();
 		player_refresh_now_playing();
 		break;
@@ -214,8 +247,32 @@ static void pump_cb(lv_timer_t *timer) {
 	char current[512];
 	audio_get_current_file(current, sizeof(current));
 	if (!dlna_owns_path(current)) {
+		reported_status = AUDIO_STATUS_STOPPED;
+		claim_seen_playing = false;
 		dlna_report_stopped();
 		return;
+	}
+
+	audio_status_t st = audio_get_status();
+	if (st == AUDIO_STATUS_PLAYING) {
+		claim_seen_playing = true;
+		if (reported_status != AUDIO_STATUS_PLAYING) {
+			reported_status = AUDIO_STATUS_PLAYING;
+			dlna_report_playing(current);
+		}
+	} else if (st == AUDIO_STATUS_PAUSED) {
+		claim_seen_playing = true;
+		if (reported_status != AUDIO_STATUS_PAUSED) {
+			reported_status = AUDIO_STATUS_PAUSED;
+			dlna_report_paused();
+		}
+	} else if (st == AUDIO_STATUS_STOPPED) {
+		if (!claim_seen_playing && lv_tick_elaps(claim_started_ms) >= CLAIM_START_TIMEOUT_MS) {
+			fprintf(stderr, "dlna: decoder did not start playing %s; reporting stopped\n", current);
+			reported_status = AUDIO_STATUS_STOPPED;
+			dlna_report_stopped();
+			return;
+		}
 	}
 
 	double position = 0, duration = 0;

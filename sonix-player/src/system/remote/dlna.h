@@ -124,13 +124,13 @@ void dlna_set_command_hook(void (*hook)(void));
 
 // Which file DLNA is playing, and who owns playback.
 //
-// The UI calls dlna_report_playing() as soon as it has handed the file to
-// playback: from then on the loaded track belongs to DLNA, the position must be
-// reported to dmrd and the end must be announced. dlna_report_stopped() is the
-// opposite -- anything else taking over the player (a local track, radio,
-// another album) takes playback away from DLNA, and nothing is reported from
-// then on.
+// dlna_claim_playback() records that playback of `path` has been handed to
+// audio without claiming PLAYING to dmrd yet; dlna_report_playing() /
+// dlna_report_paused() report the actual audio state once the decoder starts
+// or pauses, and dlna_report_stopped() releases ownership and notifies dmrd.
+void dlna_claim_playback(const char *path);
 void dlna_report_playing(const char *path);
+void dlna_report_paused(void);
 void dlna_report_stopped(void);
 bool dlna_owns_playback(void);
 

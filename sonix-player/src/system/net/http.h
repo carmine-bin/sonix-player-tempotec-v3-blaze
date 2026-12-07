@@ -158,6 +158,13 @@ typedef struct {
 	// meaningful when icy_metaint > 0.
 	int meta_countdown;
 
+	// Transfer-Encoding: chunked framing state (for servers that stream audio
+	// without Content-Length, e.g. Music Assistant DLNA).
+	bool chunked;
+	bool chunk_eof;
+	long chunk_left;
+	bool chunk_need_crlf;
+
 	// The last "StreamTitle" the station sent, or empty. Updated in place by
 	// http_stream_read(); the caller polls it.
 	char stream_title[256];

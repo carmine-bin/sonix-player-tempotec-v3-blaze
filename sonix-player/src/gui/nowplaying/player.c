@@ -4764,6 +4764,16 @@ void player_screen_prev(void) {
 	device_state_t state;
 	device_state_get(&state);
 
+	if (dlna_owns_playback() || dlna_owns_path(state.current_file)) {
+		if (state.progress_current_secs > 3.0) {
+			device_state_seek(0);
+		} else if (dlna_owns_playback()) {
+			dlna_request_prev();
+		}
+		update_progress();
+		return;
+	}
+
 	// On a book these two are not "previous chapter" and "next chapter": they
 	// are ten seconds back and ten seconds on, which is what somebody who
 	// missed a sentence reaches for. Chapters have their own list.
@@ -4796,6 +4806,15 @@ static const char *const PROF_PROGRESS = "skip_update_progress";
 
 void player_screen_next(void) {
 	if (live_step(1)) {
+		return;
+	}
+
+	device_state_t dlna_st;
+	device_state_get(&dlna_st);
+	if (dlna_owns_playback() || dlna_owns_path(dlna_st.current_file)) {
+		if (dlna_owns_playback()) {
+			dlna_request_next();
+		}
 		return;
 	}
 
@@ -4903,8 +4922,12 @@ void player_key_next(void) {
 
 	// On a track coming from DLNA, "next" is a question for the phone: the
 	// queue is its own.
-	if (dlna_owns_playback()) {
-		dlna_request_next();
+	device_state_t dlna_st;
+	device_state_get(&dlna_st);
+	if (dlna_owns_playback() || dlna_owns_path(dlna_st.current_file)) {
+		if (dlna_owns_playback()) {
+			dlna_request_next();
+		}
 		return;
 	}
 
@@ -4936,12 +4959,12 @@ void player_key_prev(void) {
 	device_state_t state;
 	device_state_get(&state);
 
-	if (dlna_owns_playback()) {
+	if (dlna_owns_playback() || dlna_owns_path(state.current_file)) {
 		// As elsewhere: within the first few seconds go back to the start,
 		// later ask for the previous track -- only here the phone is asked.
 		if (state.progress_current_secs > 3.0) {
 			device_state_seek(0);
-		} else {
+		} else if (dlna_owns_playback()) {
 			dlna_request_prev();
 		}
 		return;

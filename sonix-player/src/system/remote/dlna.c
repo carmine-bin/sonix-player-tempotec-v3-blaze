@@ -871,11 +871,12 @@ static void clear_meta(void) {
 }
 
 // Position and duration, for get_position_info and for the heartbeat towards
-// dmrd. Filled in by the UI (see dlna_report_progress).
+// dmrd. Filled in by the UI (see dlna_report_progress / dlna_report_volume).
 static pthread_mutex_t progress_lock = PTHREAD_MUTEX_INITIALIZER;
 static int progress_pos_secs;
 static int progress_dur_secs;
 static int volume_percent = 50;
+static int last_sent_volume = -1;
 
 void dlna_claim_playback(const char *path) {
 	pthread_mutex_lock(&state_lock);
@@ -918,14 +919,35 @@ bool dlna_owns_playback(void) {
 	return own;
 }
 
+void dlna_report_volume(int volume) {
+	if (volume < 0) {
+		volume = 0;
+	} else if (volume > 100) {
+		volume = 100;
+	}
+	bool changed = false;
+	pthread_mutex_lock(&progress_lock);
+	volume_percent = volume;
+	if (volume != last_sent_volume) {
+		last_sent_volume = volume;
+		changed = true;
+	}
+	pthread_mutex_unlock(&progress_lock);
+	if (changed && dlna_running()) {
+		char message[32];
+		snprintf(message, sizeof(message), "set_volume@%d", volume);
+		control_post(message);
+	}
+}
+
 // Called from the UI tick: it is the one that can read audio.c safely and the
 // one that knows the volume in effect.
 void dlna_report_progress(int position_secs, int duration_secs, int volume) {
 	pthread_mutex_lock(&progress_lock);
 	progress_pos_secs = position_secs;
 	progress_dur_secs = duration_secs;
-	volume_percent = volume;
 	pthread_mutex_unlock(&progress_lock);
+	dlna_report_volume(volume);
 }
 
 static void handle(int fd, const char *cmd) {
@@ -1219,6 +1241,10 @@ static void service_start(void) {
 		set_error(tr("dlna_start_failed"));
 		return;
 	}
+	pthread_mutex_lock(&progress_lock);
+	last_sent_volume = -1;
+	pthread_mutex_unlock(&progress_lock);
+
 	pthread_mutex_lock(&ctl_lock);
 	service_up = true;
 	pthread_mutex_unlock(&ctl_lock);

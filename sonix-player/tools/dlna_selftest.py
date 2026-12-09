@@ -288,6 +288,10 @@ def test_dmrd(dmrd_bin, tmpdir):
             f"<CurrentURIMetaData>{didl}</CurrentURIMetaData>",
         )
         assert st == 200
+        for _ in range(20):
+            if "set_meta:title:Test & Song" in streamer_msgs:
+                break
+            time.sleep(0.02)
         assert "set_uri:http://127.0.0.1:8095/stream.flac?a=1&b=2" in streamer_msgs
         assert "set_meta:title:Test & Song" in streamer_msgs
 
@@ -333,6 +337,55 @@ def test_dmrd(dmrd_bin, tmpdir):
         time.sleep(0.1)
         st, body = soap_call(port, "/upnp/control/avtransport", avt_svc, "GetTransportInfo", "<InstanceID>0</InstanceID>")
         assert ET.fromstring(body).findtext(".//CurrentTransportState") == "STOPPED"
+
+        # 7b) RenderingControl SUBSCRIBE must report real device volume (65, not 50),
+        #     and local volume changes via control 'set_volume@N' emit a GENA event.
+        rcs_before = len(gena_events)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "SUBSCRIBE",
+            "/upnp/event/renderingcontrol",
+            headers={
+                "CALLBACK": f"<http://127.0.0.1:{gena_port}/rcs>",
+                "NT": "upnp:event",
+                "TIMEOUT": "Second-1800",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+        for _ in range(30):
+            if len(gena_events) > rcs_before:
+                break
+            time.sleep(0.05)
+        assert len(gena_events) > rcs_before and 'val=&quot;65&quot;' in gena_events[rcs_before][1], gena_events[rcs_before:]
+
+        rcs_before = len(gena_events)
+        send_control(control_sock, "set_volume@23")
+        for _ in range(30):
+            if len(gena_events) > rcs_before:
+                break
+            time.sleep(0.05)
+        assert any('val=&quot;23&quot;' in ev[1] for ev in gena_events[rcs_before:]), gena_events[rcs_before:]
+
+        # 7c) SetNextAVTransportURI + player 'next' advances to the queued track.
+        st, _ = soap_call(
+            port,
+            "/upnp/control/avtransport",
+            avt_svc,
+            "SetNextAVTransportURI",
+            "<InstanceID>0</InstanceID><NextURI>http://127.0.0.1:8095/next.flac</NextURI><NextURIMetaData></NextURIMetaData>",
+        )
+        assert st == 200
+        send_control(control_sock, "next")
+        for _ in range(20):
+            if "set_uri:http://127.0.0.1:8095/next.flac" in streamer_msgs:
+                break
+            time.sleep(0.02)
+        assert "set_uri:http://127.0.0.1:8095/next.flac" in streamer_msgs
+        st, body = soap_call(port, "/upnp/control/avtransport", avt_svc, "GetTransportInfo", "<InstanceID>0</InstanceID>")
+        assert ET.fromstring(body).findtext(".//CurrentTransportState") == "TRANSITIONING"
 
         # 8) Clean shutdown via control 'exit', then restart on exact same port & same UUID.
         send_control(control_sock, "exit")

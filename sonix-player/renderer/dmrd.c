@@ -1315,7 +1315,47 @@ static void handle_avtransport(int fd, const char *action, const char *body) {
 		return;
 	}
 
-	if (strcmp(action, "Next") == 0 || strcmp(action, "Previous") == 0) {
+	if (strcmp(action, "Next") == 0) {
+		bool had_next = false;
+		char nuri[DMRD_URI_MAX] = "", nmeta[DMRD_META_MAX] = "";
+		pthread_mutex_lock(&g_state_lock);
+		if (g_next_uri[0]) {
+			had_next = true;
+			snprintf(nuri, sizeof(nuri), "%s", g_next_uri);
+			snprintf(nmeta, sizeof(nmeta), "%s", g_next_meta);
+			snprintf(g_cur_uri, sizeof(g_cur_uri), "%s", nuri);
+			snprintf(g_cur_meta, sizeof(g_cur_meta), "%s", nmeta);
+			g_next_uri[0] = '\0';
+			g_next_meta[0] = '\0';
+			g_pos_secs = 0;
+			g_dur_secs = 0;
+			g_uri_pending = false;
+			g_tstate = ST_TRANSITIONING;
+		}
+		pthread_mutex_unlock(&g_state_lock);
+
+		if (had_next) {
+			char cmd[DMRD_URI_MAX + 16];
+			snprintf(cmd, sizeof(cmd), "set_uri:%s", nuri);
+			streamer_send(cmd, NULL, 0);
+			send_didl_meta(nmeta);
+			streamer_send("play@0", NULL, 0);
+			gena_notify_all(SVC_AVT);
+		}
+		soap_reply(fd, SVC, action, "");
+		return;
+	}
+
+	if (strcmp(action, "Previous") == 0) {
+		pthread_mutex_lock(&g_state_lock);
+		bool has_uri = g_cur_uri[0] != '\0';
+		pthread_mutex_unlock(&g_state_lock);
+		if (has_uri) {
+			streamer_send("seek@0", NULL, 0);
+			pthread_mutex_lock(&g_state_lock);
+			g_pos_secs = 0;
+			pthread_mutex_unlock(&g_state_lock);
+		}
 		soap_reply(fd, SVC, action, "");
 		return;
 	}
@@ -1433,24 +1473,31 @@ static void handle_avtransport(int fd, const char *action, const char *body) {
 	soap_fault(fd, 401, "Invalid Action");
 }
 
+static void sync_volume_from_streamer(void) {
+	char ans[32];
+	if (!streamer_send("get_volume", ans, sizeof(ans)) || !ans[0]) {
+		return;
+	}
+	int vol = atoi(ans);
+	if (vol < 0) vol = 0;
+	if (vol > 100) vol = 100;
+	pthread_mutex_lock(&g_state_lock);
+	g_volume = vol;
+	g_muted = (vol == 0);
+	if (vol > 0) {
+		g_unmuted_volume = vol;
+	}
+	pthread_mutex_unlock(&g_state_lock);
+}
+
 static void handle_renderingcontrol(int fd, const char *action, const char *body) {
 	static const char SVC[] = "urn:schemas-upnp-org:service:RenderingControl:1";
 
 	if (strcmp(action, "GetVolume") == 0) {
-		char ans[32];
-		int vol = -1;
-		if (streamer_send("get_volume", ans, sizeof(ans)) && ans[0]) {
-			vol = atoi(ans);
-			if (vol < 0) vol = 0;
-			if (vol > 100) vol = 100;
-			pthread_mutex_lock(&g_state_lock);
-			g_volume = vol;
-			pthread_mutex_unlock(&g_state_lock);
-		} else {
-			pthread_mutex_lock(&g_state_lock);
-			vol = g_volume;
-			pthread_mutex_unlock(&g_state_lock);
-		}
+		sync_volume_from_streamer();
+		pthread_mutex_lock(&g_state_lock);
+		int vol = g_volume;
+		pthread_mutex_unlock(&g_state_lock);
 		char inner[64];
 		snprintf(inner, sizeof(inner), "<CurrentVolume>%d</CurrentVolume>", vol);
 		soap_reply(fd, SVC, action, inner);
@@ -1683,6 +1730,9 @@ static void handle_subscribe(int fd, const char *path, const char *headers) {
 	snprintf(extra, sizeof(extra), "SID: %s\r\nTIMEOUT: Second-%d\r\n", snap.sid, timeout_s);
 	http_send(fd, "200 OK", NULL, extra, NULL, 0);
 
+	if (svc == SVC_RCS) {
+		sync_volume_from_streamer();
+	}
 	char *body = build_event_body(svc);
 	if (body) {
 		dispatch_notify(&snap, 0, body);
@@ -2075,8 +2125,10 @@ static void handle_control_msg(const char *msg) {
 		return;
 	}
 
-	if (strcmp(msg, "play_finish") == 0) {
+	if (strcmp(msg, "play_finish") == 0 || strcmp(msg, "next") == 0) {
+		bool is_next_btn = strcmp(msg, "next") == 0;
 		char nuri[DMRD_URI_MAX] = "", nmeta[DMRD_META_MAX] = "";
+		bool changed = false;
 		pthread_mutex_lock(&g_state_lock);
 		if (g_next_uri[0]) {
 			snprintf(nuri, sizeof(nuri), "%s", g_next_uri);
@@ -2087,10 +2139,13 @@ static void handle_control_msg(const char *msg) {
 			g_next_meta[0] = '\0';
 			g_pos_secs = 0;
 			g_dur_secs = 0;
+			g_uri_pending = false;
 			g_tstate = ST_TRANSITIONING;
-		} else {
+			changed = true;
+		} else if (!is_next_btn) {
 			g_tstate = ST_STOPPED;
 			g_pos_secs = 0;
+			changed = true;
 		}
 		pthread_mutex_unlock(&g_state_lock);
 
@@ -2101,7 +2156,43 @@ static void handle_control_msg(const char *msg) {
 			send_didl_meta(nmeta);
 			streamer_send("play@0", NULL, 0);
 		}
-		gena_notify_all(SVC_AVT);
+		if (changed) {
+			gena_notify_all(SVC_AVT);
+		}
+		return;
+	}
+
+	if (strcmp(msg, "previous") == 0) {
+		pthread_mutex_lock(&g_state_lock);
+		bool has_uri = g_cur_uri[0] != '\0';
+		pthread_mutex_unlock(&g_state_lock);
+		if (has_uri) {
+			streamer_send("seek@0", NULL, 0);
+			pthread_mutex_lock(&g_state_lock);
+			g_pos_secs = 0;
+			pthread_mutex_unlock(&g_state_lock);
+		}
+		return;
+	}
+
+	if (strncmp(msg, "set_volume@", 11) == 0) {
+		int vol = atoi(msg + 11);
+		if (vol < 0) vol = 0;
+		if (vol > 100) vol = 100;
+		bool changed = false;
+		pthread_mutex_lock(&g_state_lock);
+		if (vol != g_volume) {
+			g_volume = vol;
+			g_muted = (vol == 0);
+			if (vol > 0) {
+				g_unmuted_volume = vol;
+			}
+			changed = true;
+		}
+		pthread_mutex_unlock(&g_state_lock);
+		if (changed) {
+			gena_notify_all(SVC_RCS);
+		}
 		return;
 	}
 
@@ -2237,6 +2328,7 @@ int main(int argc, char **argv) {
 		ssdp_live = pthread_create(&ssdp_thread, NULL, ssdp_worker, NULL) == 0;
 	}
 
+	sync_volume_from_streamer();
 	write_result_file("dlna_success_init");
 	fprintf(stderr, "dmrd: ready name=\"%s\" uuid=%s port=%d\n", cfg_friendly_name, g_uuid, g_http_port);
 

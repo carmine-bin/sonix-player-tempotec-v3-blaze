@@ -144,6 +144,10 @@ bool dlna_owns_path(const char *path);
 // heartbeat sent towards it are answered from here.
 void dlna_report_progress(int position_secs, int duration_secs, int volume);
 
+// Updates the current device volume for dmrd's get_volume and RenderingControl
+// LastChange events, even before a track starts playing.
+void dlna_report_volume(int volume);
+
 // The track ended on its own: telling the controller usually makes it send the
 // next one straight away.
 void dlna_notify_finished(void);

@@ -237,6 +237,10 @@ static void pump_cb(lv_timer_t *timer) {
 	// After the commands: a play just taken is what makes the fast period due.
 	pump_pace();
 
+	// Keep dmrd's volume synced even while idle so a controller connecting or
+	// subscribing to RenderingControl never starts out believing volume is 50%.
+	dlna_report_volume(get_volume_percent());
+
 	if (!dlna_owns_playback()) {
 		return;
 	}
@@ -390,6 +394,7 @@ static void toggle_changed_cb(lv_event_t *e) {
 	}
 
 	if (on) {
+		dlna_report_volume(get_volume_percent());
 		// Re-check the scratch directory now: the card may have been inserted
 		// after boot. Only when one is really there, though -- main.c has
 		// already set a fallback root, and overwriting it with NULL would leave

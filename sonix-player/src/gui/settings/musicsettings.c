@@ -258,7 +258,8 @@ static void lineout_toggle_cb(lv_event_t *e) {
 		return;
 	}
 	lineout_refresh(); // off again until the warning is accepted
-	if (bluetooth_audio_active() || headphone_jack_state() == JACK_NONE) {
+	int jack = headphone_jack_state();
+	if (bluetooth_audio_active() || jack == JACK_NONE || jack == JACK_OPTICAL) {
 		gui_notify_popup("quickpanel_line_out_needs_the_jack");
 		return;
 	}

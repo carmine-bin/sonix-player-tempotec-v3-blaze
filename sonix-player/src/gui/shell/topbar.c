@@ -334,7 +334,10 @@ static void refresh_headphone_icon(void) {
 		char device[160];
 		audio_get_output_device(device, sizeof(device));
 		if (!device[0] || strcmp(device, "default") == 0) {
-			player_output_unplugged(last_state == JACK_BALANCED ? "the 4.4 mm jack" : "the 3.5 mm jack");
+			const char *who = last_state == JACK_BALANCED ? "the 4.4 mm jack"
+							: last_state == JACK_OPTICAL  ? "the optical S/PDIF output"
+														  : "the 3.5 mm jack";
+			player_output_unplugged(who);
 		}
 	}
 
@@ -366,8 +369,8 @@ static void refresh_headphone_icon(void) {
 		return;
 	}
 	// Line out takes the jack's place, in the jack's colour: it is that socket,
-	// driven for an amplifier.
-	lv_image_set_src(hp_icon, lineout ? &icon_lineout_status : &icon_headphones);
+	// driven for an amplifier. Optical S/PDIF reuses the line-out glyph in cyan.
+	lv_image_set_src(hp_icon, (lineout || state == JACK_OPTICAL) ? &icon_lineout_status : &icon_headphones);
 
 	if (state == JACK_NONE) {
 		lv_obj_set_hidden(hp_icon, true);
@@ -375,7 +378,11 @@ static void refresh_headphone_icon(void) {
 	}
 
 	lv_obj_set_hidden(hp_icon, false);
-	if (state == JACK_BALANCED) {
+	if (state == JACK_OPTICAL) {
+		// Cyan marks optical S/PDIF digital output.
+		lv_obj_set_style_image_recolor(hp_icon, lv_color_make(64, 196, 255), 0);
+		lv_obj_set_style_image_recolor_opa(hp_icon, LV_OPA_COVER, 0);
+	} else if (state == JACK_BALANCED) {
 		// Gold marks the balanced output.
 		lv_obj_set_style_image_recolor(hp_icon, lv_color_make(212, 175, 55), 0);
 		lv_obj_set_style_image_recolor_opa(hp_icon, LV_OPA_COVER, 0);

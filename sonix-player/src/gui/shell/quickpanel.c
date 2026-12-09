@@ -1597,7 +1597,8 @@ static void lineout_clicked_cb(lv_event_t *e) {
 
 	// Nothing to drive: an empty socket, or sound going out over the air, where
 	// the fixed level would reach the headphones as an absolute volume.
-	if (bluetooth_audio_active() || headphone_jack_state() == JACK_NONE) {
+	int jack = headphone_jack_state();
+	if (bluetooth_audio_active() || jack == JACK_NONE || jack == JACK_OPTICAL) {
 		gui_notify_popup("quickpanel_line_out_needs_the_jack");
 		return;
 	}
@@ -1856,6 +1857,7 @@ static void wifi_transfer_clicked_cb(lv_event_t *e) {
 	if (from_player) {
 		player_sheet_close(false);
 	}
+	gui_ensure_deferred_built();
 	wifitransfer_page_open_started();
 	if (from_player) {
 		switcher_set_player_return(wifitransfer_screen);

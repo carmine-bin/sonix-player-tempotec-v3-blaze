@@ -118,6 +118,7 @@ int get_high_gain(void);
 #define JACK_NONE 0
 #define JACK_HEADSET 1	// 3.5 mm
 #define JACK_BALANCED 2 // 4.4 mm
+#define JACK_OPTICAL 3	// 3.5 mm optical S/PDIF (Blaze)
 int headphone_jack_state(void);
 void change_volume(long amount);
 long get_volume(void);

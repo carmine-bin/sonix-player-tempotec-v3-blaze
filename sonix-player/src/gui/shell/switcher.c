@@ -501,6 +501,9 @@ static bool page_has_no_chevron(lv_obj_t *screen) {
 }
 
 static void load_screen(lv_obj_t *target_screen) {
+	if (target_screen != main_menu_screen) {
+		gui_ensure_deferred_built();
+	}
 	// Every page keeps the status bar. The player is not a page -- it slides
 	// over the top of one -- so nothing here has to make room for it.
 	topbar_set_hidden(false);

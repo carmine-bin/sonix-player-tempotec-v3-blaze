@@ -434,6 +434,15 @@ int alsa_set_control(const char *name, long value) {
 	return err;
 }
 
+// TempoTec V3 Blaze 3.5 mm combo socket: any 3.5 mm plug trips the rear
+// mechanical switch (optical3p5=1), while a conductive metal headphone plug
+// also trips headset=1. Matching sa_sound_switch.ko's exact aldo3 condition,
+// a plug is mini-TOSLINK optical only when optical3p5=1 and headset=0.
+static bool optical_plugged(void) {
+	return alsa_board_is_ak4493() && file_matches("/sys/class/switch/optical3p5/state", "1") &&
+		   !file_matches("/sys/class/switch/headset/state", "1");
+}
+
 // Returns a valid value for ALSA "Output Port Switch" based on what is plugged
 // in.
 int detect_output(void) {
@@ -444,6 +453,11 @@ int detect_output(void) {
 	// fixed level alone.
 	if (alsa_board_is_cs43131()) {
 		return 2;
+	}
+
+	// Route 4 powers down the analog stage and puts HBC3000 into S/PDIF mode.
+	if (optical_plugged()) {
+		return 4;
 	}
 
 	bool balanced = file_matches(sysfs_bal_switch, "1");
@@ -467,11 +481,14 @@ int detect_output(void) {
 }
 
 bool alsa_jack_plugged(void) {
-	return file_matches("/sys/class/switch/headset/state", "1") || file_matches("/sys/class/switch/balance/state", "1");
+	return file_matches("/sys/class/switch/headset/state", "1") || file_matches("/sys/class/switch/balance/state", "1") ||
+		   optical_plugged();
 }
 
-// See alsa-controls.h. Two sockets: {1, 2} single-ended and {3} balanced.
-int output_reinit_partner(int route) { return route == 3 ? 2 : 3; }
+// See alsa-controls.h. Two analog sockets: {1, 2} single-ended and {3} balanced;
+// route 4 (Blaze optical S/PDIF) pairs with 5 (parked off) so re-init never
+// powers the analog stage unnecessarily.
+int output_reinit_partner(int route) { return route == 4 ? 5 : (route == 3 ? 2 : 3); }
 
 // True when the balanced line out is what the route should be carrying: the
 // flag the machine driver reads while applying route 3.
@@ -805,6 +822,13 @@ void alsa_controls_reapply(void) {
 // (routing happens before opening, and a reroute closes first). Writing the
 // route on a live stream stalls the DMA.
 static int write_output_route(int route) {
+	// Route 4 (Blaze optical S/PDIF) has no "same-socket" shortcut against any
+	// analog route in codec_board_ot_put, and detouring through route 2 would
+	// power on the analog stage just to shut it down 30 ms later.
+	if (route == 4) {
+		printf("set output: writing optical S/PDIF route 4\n");
+		return alsa_set_control("Output Port Switch", 4);
+	}
 	// A different valid route, to break the "X == X" shortcut -- but one from
 	// the same socket as the target wherever there is a choice. Routes 1 and 2
 	// are the two faces of the 3.5 mm jack and the driver runs nothing when it
@@ -1295,8 +1319,8 @@ void lineout_set(bool on) {
 		// lets the rule below be simple: the mode belongs to one jack, and any
 		// change of jack ends it. Plug the cable, then switch it on.
 		int jack = headphone_jack_state();
-		if (jack == JACK_NONE) {
-			fprintf(stderr, "alsa: line out refused, nothing is plugged in\n");
+		if (jack == JACK_NONE || jack == JACK_OPTICAL) {
+			fprintf(stderr, "alsa: line out refused, no analog jack is plugged in\n");
 			return;
 		}
 
@@ -1373,8 +1397,12 @@ int get_high_gain(void) { return gain_level == gain_level_count() - 1; }
 
 
 // Which jack is occupied right now: reads the same switch nodes the output
-// route detection uses. Balanced wins when both report plugged.
+// route detection uses. Optical S/PDIF wins on the Blaze (only when
+// optical3p5=1 and headset=0), then balanced, then 3.5 mm analog.
 int headphone_jack_state(void) {
+	if (optical_plugged()) {
+		return JACK_OPTICAL;
+	}
 	if (file_matches("/sys/class/switch/balance/state", "1")) {
 		return JACK_BALANCED;
 	}

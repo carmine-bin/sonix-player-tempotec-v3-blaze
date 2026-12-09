@@ -960,6 +960,26 @@ static void load_and_play_at(const char *filepath, double position) {
 	if (!prefetch_take_meta(current_metadata_file, &current_metadata)) {
 		metadata_read(current_metadata_file, &current_metadata);
 	}
+	// DLNA tracks start playing as soon as the prebuffer lands (before a large
+	// embedded cover or trailing tag block has arrived), and WAV/Audio Cast
+	// streams carry no embedded tags at all. Fall back to the controller's
+	// DIDL-Lite metadata so Now Playing shows the real track info immediately.
+	if (dlna_owns_path(current_metadata_file)) {
+		dlna_state_t ds;
+		dlna_get_state(&ds);
+		if (!current_metadata.title[0] && ds.title[0]) {
+			snprintf(current_metadata.title, sizeof(current_metadata.title), "%s", ds.title);
+			current_metadata.has_tags = true;
+		}
+		if (!current_metadata.artist[0] && !current_metadata.album_artist[0] && ds.artist[0]) {
+			snprintf(current_metadata.artist, sizeof(current_metadata.artist), "%s", ds.artist);
+			current_metadata.has_tags = true;
+		}
+		if (!current_metadata.album[0] && ds.album[0]) {
+			snprintf(current_metadata.album, sizeof(current_metadata.album), "%s", ds.album);
+			current_metadata.has_tags = true;
+		}
+	}
 	frameprof_end(PROF_META);
 	// Whether the loaded file is an audiobook is decided here, once per track
 	// change, and everything that dresses the player for one reads the answer

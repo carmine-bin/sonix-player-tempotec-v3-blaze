@@ -3915,11 +3915,14 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// when the requested point has not arrived -- go back to where the
 			// decoder was rather than leaving it nowhere: the music carries on
 			// from where it was, far better than playback dying for good.
+			//
+			// The decoder can also refuse a seek outright (an MP3 that would
+			// have to be decoded for minutes to get there): it is then still
+			// where it was, so the position goes back there either way.
 			uint64_t was_at = (uint64_t)(bytes_played / frame_bytes);
 			if (!decoder_seek_to_frame(dec, target_frame)) {
-				if (decoder_seek_to_frame(dec, was_at)) {
-					target_frame = was_at;
-				}
+				decoder_seek_to_frame(dec, was_at);
+				target_frame = was_at;
 			}
 			// What it is holding belongs to the part of the book just left.
 			speed_reset(stretch);

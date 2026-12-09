@@ -481,9 +481,26 @@ TEST_DIR = build_test
 IMAGE_TEST_SRCS = src/system/image/art_shrink.c src/system/image/jpeg_scaled.c src/system/image/png_scaled.c \
 				  src/system/image/png_write.c src/system/image/stb_image_impl.c
 
+# The decoders tools/mp3seek_selftest.c links against: every one but decode.c,
+# which it includes to reach the MP3 index. MP3_REPRO=<file.mp3> adds a file
+# of one's own (the hour-long one from the seek report is not in git).
+MP3SEEK_TEST_SRCS = $(filter-out src/system/decode/decode.c,$(wildcard src/system/decode/*.c)) \
+					src/system/decode/alac/alac.c src/system/decode/ape/apecore.c src/system/library/cue.c \
+					src/system/library/charset.c
+MP3_REPRO ?=
+
 .PHONY: test
 test:
 	@mkdir -p $(TEST_DIR)
+	$(CC) -O2 -Wall -Wextra -I. tools/cue_selftest.c src/system/library/cue.c src/system/library/charset.c -lpthread \
+		-o $(TEST_DIR)/cue_selftest
+	$(TEST_DIR)/cue_selftest $(TEST_DIR)
+	$(CC) -O2 -Wall -I. -DHOST_BUILD -D_FILE_OFFSET_BITS=64 $(shell pkg-config --cflags opusfile wavpack) \
+		'-DMP3_ASYNC_BYTES=(256L * 1024)' tools/mp3seek_selftest.c $(MP3SEEK_TEST_SRCS) \
+		$(shell pkg-config --libs opusfile wavpack) -lpthread -lm -o $(TEST_DIR)/mp3seek_selftest
+	$(TEST_DIR)/mp3seek_selftest $(TEST_DIR) $(MP3_REPRO) > $(TEST_DIR)/mp3seek_selftest.log 2>&1 || \
+		{ grep -v '^decode:' $(TEST_DIR)/mp3seek_selftest.log; false; }
+	@grep -E 'sample-exact|refused|skipped|passed' $(TEST_DIR)/mp3seek_selftest.log | grep -v '^decode:'
 	$(CC) -O2 -Wall -DHOST_BUILD -I. -I$(LVGL_DIR) tools/batterystats_selftest.c -lm -o $(TEST_DIR)/batterystats_selftest
 	$(TEST_DIR)/batterystats_selftest
 	$(CC) -O2 -Wall -I. tools/dsd_selftest.c src/system/decode/dsd.c -lpthread -lm -o $(TEST_DIR)/dsd_selftest

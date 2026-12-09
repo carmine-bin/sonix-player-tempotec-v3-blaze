@@ -508,6 +508,15 @@ typedef struct {
 	// audio and the point mp3_quick_point() worked out.
 	drmp3_seek_point quick[2];
 
+	// Where the first real frame is and its header, found once: see
+	// mp3_audio_start(). audio_start is -1 when none was found.
+	bool audio_known;
+	long audio_start;
+	unsigned char audio_first[4];
+
+	// The background build is started at most once per decoder.
+	bool async_tried;
+
 	// The index of a long file, built by a thread of its own. The playback
 	// thread only looks at `done` and takes the result; see mp3_index_async().
 	pthread_t thread;
@@ -990,6 +999,76 @@ static const unsigned char *mp3_window_at(mp3_window_t *w, long pos, size_t want
 	return w->buf + (pos - w->at);
 }
 
+// The frame length a header announces, padding included; 0 on free format,
+// where the length is written nowhere.
+static int mp3_frame_bytes(const unsigned char *h) {
+	int bytes = drmp3_hdr_frame_bytes(h, 0) + drmp3_hdr_padding(h);
+	return bytes > 4 ? bytes : 0;
+}
+
+// Whether `run` frames follow one another from `pos`, all of one stream --
+// that of `first` when given, otherwise that of the header at `pos`. One
+// header alone can be a coincidence inside audio data or a tag, a run of them
+// at the right distances practically never is. Running out of file after the
+// first frame still counts: a stream shorter than the run is still a stream.
+static bool mp3_run_at(mp3_window_t *w, long avail, long pos, const unsigned char *first, int run) {
+	unsigned char ref[4];
+	for (int i = 0; i < run; i++) {
+		const unsigned char *h = mp3_window_at(w, pos, 4, avail);
+		if (!h) {
+			return i > 0;
+		}
+		if (i == 0 && !first) {
+			if (!drmp3_hdr_valid(h)) {
+				return false;
+			}
+			memcpy(ref, h, 4); // copied: the next read can move the window
+			first = ref;
+		} else if (!drmp3_hdr_compare(first, h)) {
+			return false;
+		}
+		int bytes = mp3_frame_bytes(h);
+		if (!bytes) {
+			return false;
+		}
+		pos += bytes;
+	}
+	return true;
+}
+
+// How far a lost stream is looked for before giving up: a tag or a damaged
+// stretch in the middle of a file.
+#define MP3_RESYNC_BYTES (64 * 1024)
+
+// Finds the frame header at or after `pos` that is followed by another one,
+// both of the stream of `first` (any stream when NULL). -1 when there is none
+// within MP3_RESYNC_BYTES.
+static long mp3_resync(mp3_window_t *w, long avail, const unsigned char *first, long pos) {
+	long limit = pos + MP3_RESYNC_BYTES;
+	for (; pos < limit; pos++) {
+		if (!mp3_window_at(w, pos, 4, avail)) {
+			return -1;
+		}
+		if (mp3_run_at(w, avail, pos, first, 2)) {
+			return pos;
+		}
+	}
+	return -1;
+}
+
+// An ID3v2 tag at `pos`: where it ends. `pos` itself when there is none. Mixes
+// glued together from several files carry one in the middle, often with a
+// cover inside that is far bigger than MP3_RESYNC_BYTES.
+static long mp3_skip_id3v2(mp3_window_t *w, long avail, long pos) {
+	const unsigned char *h = mp3_window_at(w, pos, 10, avail);
+	if (!h || h[0] != 'I' || h[1] != 'D' || h[2] != '3' || h[3] == 0xff || h[4] == 0xff ||
+		((h[6] | h[7] | h[8] | h[9]) & 0x80)) {
+		return pos;
+	}
+	long size = ((long)h[6] << 21) | ((long)h[7] << 14) | ((long)h[8] << 7) | (long)h[9];
+	return pos + 10 + size + ((h[5] & 0x10) ? 10 : 0);
+}
+
 // What this frame asks of the reservoir (main_data_begin) and what it leaves
 // behind. All of it is in the header and the side info that follows -- no
 // decoding.
@@ -1057,6 +1136,16 @@ static drmp3_uint32 mp3_scan(mp3_scan_t *sc, uint64_t next_target, drmp3_seek_po
 	long pos = sc->pos;
 	uint64_t pcm = sc->pcm;
 
+	// What minimp3 does at a stretch that is not frames, followed here so that
+	// the points past it are counted the way a straight decode counts:
+	//   - a frame is only taken when the next header matches it, so the last
+	//     frame before the stretch is dropped;
+	//   - past it the decoder starts over cold, reservoir empty, and frames
+	//     until one finds its data give nothing (mp3_cold_start_t's rule).
+	unsigned counted = 0;	   // samples the previous frame was counted for
+	bool noted = false;		   // a point was noted on the previous frame
+	mp3_cold_start_t restart = {0}; // .pending while the cold restart lasts
+
 	while (count < max && !(sc->cancel && *sc->cancel)) {
 		if (sc->stop_pcm && pcm > sc->stop_pcm && !cold.pending) {
 			break;
@@ -1072,26 +1161,30 @@ static drmp3_uint32 mp3_scan(mp3_scan_t *sc, uint64_t next_target, drmp3_seek_po
 
 		if (!drmp3_hdr_valid(h) || (sc->first[0] && !drmp3_hdr_compare(sc->first, h))) {
 			// A header that does not match nearly always means a tag wedged in
-			// the middle (APE, a trailing ID3v1). Try to resynchronise a little
-			// further on; failing that, stop and keep what has been indexed so
-			// far -- it is still valid.
-			long limit = pos + 8192;
-			long back = pos;
-			bool found = false;
-			for (pos++; pos < limit; pos++) {
-				const unsigned char *p = mp3_window_at(sc->w, pos, 8, sc->avail);
-				if (!p) {
-					break;
-				}
-				if (drmp3_hdr_valid(p) && (!sc->first[0] || drmp3_hdr_compare(sc->first, p))) {
-					found = true;
-					break;
-				}
+			// the middle (an ID3v2 between two glued files, APE, a trailing
+			// ID3v1) or a damaged stretch. Step over a tag that says its size,
+			// otherwise look for two frames in a row of this stream further on;
+			// failing that, stop and keep what has been indexed so far -- it is
+			// still valid.
+			long next = mp3_skip_id3v2(sc->w, sc->avail, pos);
+			if (next == pos) {
+				next = mp3_resync(sc->w, sc->avail, sc->first[0] ? sc->first : NULL, pos + 1);
 			}
-			if (!found) {
-				pos = back;
+			if (next < 0) {
 				break;
 			}
+			if (counted) {
+				pcm -= counted; // the frame before the stretch, dropped
+				if (noted) {
+					count--; // a point that frame was to land on
+					next_target = pcm;
+				}
+				counted = 0;
+				noted = false;
+			}
+			restart.pending = true;
+			restart.reserv = 0;
+			pos = next;
 			cold.pending = false; // the earlier candidate no longer holds
 			continue;
 		}
@@ -1108,6 +1201,18 @@ static drmp3_uint32 mp3_scan(mp3_scan_t *sc, uint64_t next_target, drmp3_seek_po
 
 		int wants = 0, leaves = 0;
 		mp3_reservoir_needs(h, bytes, &wants, &leaves);
+
+		bool counts = true;
+		if (restart.pending) {
+			if (restart.reserv >= wants) {
+				restart.pending = false;
+			} else {
+				counts = false;
+				int have = restart.reserv < wants ? restart.reserv : wants;
+				restart.reserv = have + leaves > MP3_RESERVOIR_MAX ? MP3_RESERVOIR_MAX : have + leaves;
+			}
+		}
+		noted = false;
 
 		// Enough music has passed since the last point: take this frame as the
 		// candidate to restart the decoder from. Where it will really land is
@@ -1138,6 +1243,7 @@ static drmp3_uint32 mp3_scan(mp3_scan_t *sc, uint64_t next_target, drmp3_seek_po
 				p->pcmFramesToDiscard = 0;
 				next_target = pcm + sc->spacing;
 				cold.pending = false;
+				noted = true;
 			} else {
 				// It did not make it: minimp3 swallows the frame and moves on,
 				// and the reservoir fills with what was there plus what this
@@ -1153,7 +1259,8 @@ static drmp3_uint32 mp3_scan(mp3_scan_t *sc, uint64_t next_target, drmp3_seek_po
 			}
 		}
 
-		pcm += samples;
+		counted = counts ? samples : 0;
+		pcm += counted;
 		pos += bytes;
 	}
 
@@ -1188,14 +1295,16 @@ static uint64_t mp3_spacing(int sample_rate, uint64_t total_pcm_frames) {
 	return spacing;
 }
 
-// Reads the file from `start` looking only at headers and notes a point every
+// Reads the file from `from` -- the first real frame, whose header is `first`
+// (NULL when unknown) -- looking only at headers and notes a point every
 // `spacing` samples, up to the end or, with `stop_pcm`, to that many samples.
-// The table comes back in *points_out (owned by the caller) with its size in
-// *count_out and how far it read in *scanned_out. False when no point past the
-// start could be noted.
-static bool mp3_index_scan(const char *path, long start, long avail, uint64_t delay, uint64_t spacing,
-						   uint64_t stop_pcm, volatile int *cancel, bool drop_cache,
-						   drmp3_seek_point **points_out, drmp3_uint32 *count_out, long *scanned_out) {
+// The table starts at `start`, where dr_mp3 puts zero. The table comes back in
+// *points_out (owned by the caller) with its size in *count_out and how far it
+// read in *scanned_out. False when no point past the start could be noted.
+static bool mp3_index_scan(const char *path, long start, long from, const unsigned char *first, long avail,
+						   uint64_t delay, uint64_t spacing, uint64_t stop_pcm, volatile int *cancel,
+						   bool drop_cache, drmp3_seek_point **points_out, drmp3_uint32 *count_out,
+						   long *scanned_out) {
 	mp3_window_t *w = calloc(1, sizeof(*w));
 	if (!w) {
 		return false;
@@ -1218,7 +1327,10 @@ static bool mp3_index_scan(const char *path, long start, long avail, uint64_t de
 	pts[0] = mp3_start_point(start);
 
 	mp3_scan_t sc = {
-		.w = w, .avail = avail, .delay = delay, .spacing = spacing, .cancel = cancel, .pos = start, .stop_pcm = stop_pcm};
+		.w = w, .avail = avail, .delay = delay, .spacing = spacing, .cancel = cancel, .pos = from, .stop_pcm = stop_pcm};
+	if (first) {
+		memcpy(sc.first, first, 4);
+	}
 	drmp3_uint32 count = 1 + mp3_scan(&sc, spacing, pts + 1, MP3_INDEX_MAX_POINTS - 1);
 
 	if (drop_cache && sc.pos > w->dropped) {
@@ -1316,6 +1428,83 @@ static bool mp3_index_from_kept(decoder_t *dec) {
 	return true;
 }
 
+// How far past dr_mp3's start of the audio the first frame is looked for.
+#define MP3_JUNK_BYTES (256 * 1024)
+
+// Frames in a row that make the first one believable.
+#define MP3_SYNC_RUN 4
+
+// Where the first real frame is, and its header. True when there is one.
+//
+// dr_mp3 puts zero past an ID3v2 tag and a Xing/Info frame and nowhere else:
+// whatever else comes before the first frame -- zeros left by a tag editor
+// that blanked a tag instead of removing it, a second ID3v2, a stray partial
+// frame -- stays inside its start, and minimp3 walks past it quietly when it
+// decodes. Everything here that reads headers on its own has to walk past it
+// too: reading the bytes at streamStartOffset as a header finds no header at
+// all, and with no header there is no quick seek, no bitrate and no index.
+//
+// `w` may be NULL; a window is then opened for the occasion. The answer is
+// kept, except a negative one on a file still arriving.
+static bool mp3_audio_start(decoder_t *dec, mp3_window_t *w, long avail, long *pos_out, unsigned char first[4]) {
+	mp3_index_t *ix = &dec->mp3_index;
+	if (!ix->audio_known) {
+		mp3_window_t *own = NULL;
+		if (!w) {
+			own = calloc(1, sizeof(*own));
+			if (!own) {
+				return false;
+			}
+			own->at = -1;
+			own->f = fopen(dec->file, "rb");
+			if (!own->f) {
+				free(own);
+				return false;
+			}
+			w = own;
+		}
+
+		long from = (long)dec->impl.mp3->streamStartOffset;
+		long pos = from;
+		for (int tags = 0; tags < 4; tags++) {
+			long next = mp3_skip_id3v2(w, avail, pos);
+			if (next == pos) {
+				break;
+			}
+			pos = next;
+		}
+		long found = -1;
+		for (long limit = pos + MP3_JUNK_BYTES; pos < limit && mp3_window_at(w, pos, 4, avail); pos++) {
+			if (mp3_run_at(w, avail, pos, NULL, MP3_SYNC_RUN)) {
+				found = pos;
+				break;
+			}
+		}
+		if (found >= 0) {
+			memcpy(ix->audio_first, mp3_window_at(w, found, 4, avail), 4);
+			if (found != from) {
+				fprintf(stderr, "decode: mp3 audio starts at byte %ld, %ld bytes past the tags\n", found,
+						found - from);
+			}
+		}
+		ix->audio_start = found;
+		ix->audio_known = found >= 0 || !dec->growing;
+
+		if (own) {
+			fclose(own->f);
+			free(own);
+		}
+	}
+	if (ix->audio_start < 0) {
+		return false;
+	}
+	*pos_out = ix->audio_start;
+	if (first) {
+		memcpy(first, ix->audio_first, 4);
+	}
+	return true;
+}
+
 // Reads the file once looking only at headers and notes a point every
 // MP3_INDEX_SECONDS of music, in the calling thread. False when that is
 // impossible, which leaves dr_mp3's brute-force search in place: it works, it
@@ -1332,12 +1521,16 @@ static bool mp3_index_build(decoder_t *dec) {
 		return false;
 	}
 
+	long from = start;
+	unsigned char first[4];
+	bool known = mp3_audio_start(dec, NULL, avail, &from, first);
+
 	file_version_t before;
 	bool keep = !dec->growing && file_version_read(dec->file, &before);
 	drmp3_seek_point *pts = NULL;
 	drmp3_uint32 count = 0;
 	long scanned = 0;
-	if (!mp3_index_scan(dec->file, start, avail, dec->impl.mp3->delayInPCMFrames,
+	if (!mp3_index_scan(dec->file, start, from, known ? first : NULL, avail, dec->impl.mp3->delayInPCMFrames,
 						mp3_spacing(dec->sample_rate, dec->total_pcm_frames), 0, NULL, false, &pts, &count,
 						&scanned)) {
 		ix->failed = true;
@@ -1365,12 +1558,16 @@ static bool mp3_index_build(decoder_t *dec) {
 // number.
 // ---------------------------------------------------------------------------
 
+#ifndef MP3_ASYNC_BYTES // tools/mp3seek_selftest.c lowers it to test small files
 #define MP3_ASYNC_BYTES (16L * 1024 * 1024)
+#endif
 
 typedef struct {
 	decoder_t *dec;
 	char path[sizeof(((decoder_t *)0)->file)];
 	long start, avail;
+	long from;				  // the first real frame: see mp3_audio_start()
+	unsigned char first[4];	  // its header, or zeros when unknown
 	uint64_t delay, spacing;
 	bool keep;			   // a whole file, not one still downloading: the table outlives the decoder
 	file_version_t before; // the file as it was when the scan began
@@ -1390,8 +1587,8 @@ static void *mp3_index_thread(void *arg) {
 	drmp3_seek_point *pts = NULL;
 	drmp3_uint32 count = 0;
 	long scanned = 0;
-	bool ok = mp3_index_scan(job->path, job->start, job->avail, job->delay, job->spacing, 0, &ix->cancel, true,
-							 &pts, &count, &scanned);
+	bool ok = mp3_index_scan(job->path, job->start, job->from, job->first[0] ? job->first : NULL, job->avail,
+							 job->delay, job->spacing, 0, &ix->cancel, true, &pts, &count, &scanned);
 	if (ok && job->keep && !ix->cancel) {
 		mp3_index_keep(&job->before, job->start, pts, count, scanned);
 	}
@@ -1414,13 +1611,16 @@ static void *mp3_index_thread(void *arg) {
 // Starts the background build, once per file.
 static void mp3_index_async(decoder_t *dec, long start, long avail) {
 	mp3_index_t *ix = &dec->mp3_index;
-	if (ix->thread_started) {
+	if (ix->thread_started || ix->async_tried || ix->failed || dec->growing) {
 		return;
 	}
 	mp3_async_job_t *job = calloc(1, sizeof(*job));
 	if (!job) {
 		return;
 	}
+	ix->async_tried = true;
+	job->from = start;
+	mp3_audio_start(dec, NULL, avail, &job->from, job->first);
 	if (!ix->lock_ready) {
 		pthread_mutex_init(&ix->lock, NULL);
 		ix->lock_ready = true;
@@ -1483,43 +1683,25 @@ static void mp3_index_stop(mp3_index_t *ix) {
 	}
 }
 
-// Finds the frame header at or after `pos` that is followed by another one,
-// both matching `first`: one header alone can be a coincidence in the middle
-// of the audio data, two in a row practically never are. -1 when there is
-// none within a few frames.
-static long mp3_resync(mp3_window_t *w, long avail, const unsigned char *first, long pos) {
-	long limit = pos + 16 * 1024;
-	for (; pos < limit; pos++) {
-		const unsigned char *h = mp3_window_at(w, pos, 4, avail);
-		if (!h) {
-			return -1;
-		}
-		if (!drmp3_hdr_valid(h) || !drmp3_hdr_compare(first, h)) {
-			continue;
-		}
-		int bytes = drmp3_hdr_frame_bytes(h, 0) + drmp3_hdr_padding(h);
-		if (bytes <= 4) {
-			continue;
-		}
-		const unsigned char *next = mp3_window_at(w, pos + bytes, 4, avail);
-		if (next && drmp3_hdr_valid(next) && drmp3_hdr_compare(first, next)) {
-			return pos;
-		}
-	}
-	return -1;
-}
-
 // Whether every frame has the same bitrate, asked of five places spread over
 // the file. A VBR file shows a different figure at one of them practically
 // always; a Xing tag says VBR outright.
+//
+// "Constant" here means more than the figure: mp3_quick_point() finds frame N
+// at start + N average frames, so each frame found has to sit there, to the
+// byte or so padding allows. A tag or a damaged stretch in the middle (mixes
+// glued from several files), or an encoder that pads its own way, moves every
+// frame after it; such a file is left to the index, which counts real frames.
 static bool mp3_is_cbr(decoder_t *dec, mp3_window_t *w, long start, long avail, const unsigned char *first) {
 	if (dec->impl.mp3->isVBR) {
 		return false;
 	}
 	unsigned kbps = drmp3_hdr_bitrate_kbps(first);
-	if (kbps == 0) {
+	unsigned rate = drmp3_hdr_sample_rate_hz(first);
+	if (kbps == 0 || rate == 0) {
 		return false; // free format
 	}
+	double frame_bytes = (double)drmp3_hdr_frame_samples(first) * (double)kbps * 125.0 / (double)rate;
 	for (int i = 1; i <= 5; i++) {
 		long at = start + (long)((double)(avail - start) * (double)i / 6.0);
 		long pos = mp3_resync(w, avail, first, at);
@@ -1528,6 +1710,10 @@ static bool mp3_is_cbr(decoder_t *dec, mp3_window_t *w, long start, long avail, 
 		}
 		const unsigned char *h = mp3_window_at(w, pos, 4, avail);
 		if (!h || drmp3_hdr_bitrate_kbps(h) != kbps) {
+			return false;
+		}
+		double frames = (double)(pos - start) / frame_bytes;
+		if (fabs(frames - floor(frames + 0.5)) * frame_bytes > 2.0) {
 			return false;
 		}
 	}
@@ -1606,11 +1792,11 @@ static bool mp3_quick_point(decoder_t *dec, uint64_t target, drmp3_seek_point *o
 		return false;
 	}
 
+	// Frames are counted from the first real one, which is not always where
+	// dr_mp3 puts zero: see mp3_audio_start().
 	bool ok = false;
 	unsigned char first[4];
-	const unsigned char *h0 = mp3_window_at(w, start, 4, avail);
-	if (h0 && drmp3_hdr_valid(h0)) {
-		memcpy(first, h0, 4);
+	if (mp3_audio_start(dec, w, avail, &start, first)) {
 		if (ix->cbr < 0) {
 			ix->cbr = mp3_is_cbr(dec, w, start, avail, first) ? 1 : 0;
 			fprintf(stderr, "decode: %s bitrate\n", ix->cbr ? "constant" : "variable");
@@ -1684,10 +1870,8 @@ static bool mp3_probe_cbr(decoder_t *dec, long start, long avail) {
 	w->at = -1;
 	w->f = fopen(dec->file, "rb");
 	if (w->f) {
-		const unsigned char *h0 = mp3_window_at(w, start, 4, avail);
-		if (h0 && drmp3_hdr_valid(h0)) {
-			unsigned char first[4];
-			memcpy(first, h0, 4);
+		unsigned char first[4];
+		if (mp3_audio_start(dec, w, avail, &start, first)) {
 			ix->cbr = mp3_is_cbr(dec, w, start, avail, first) ? 1 : 0;
 			fprintf(stderr, "decode: %s bitrate\n", ix->cbr ? "constant" : "variable");
 		}
@@ -1727,8 +1911,12 @@ static void mp3_cue_prepare(decoder_t *dec) {
 	drmp3_seek_point *pts = NULL;
 	drmp3_uint32 count = 0;
 	long scanned = 0;
-	if (mp3_index_scan(dec->file, start, avail, delay, mp3_spacing(dec->sample_rate, dec->total_pcm_frames),
-					   dec->cue_begin + delay, NULL, true, &pts, &count, &scanned)) {
+	long from = start;
+	unsigned char first[4];
+	bool known = mp3_audio_start(dec, NULL, avail, &from, first);
+	if (mp3_index_scan(dec->file, start, from, known ? first : NULL, avail, delay,
+					   mp3_spacing(dec->sample_rate, dec->total_pcm_frames), dec->cue_begin + delay, NULL, true,
+					   &pts, &count, &scanned)) {
 		mp3_index_install(dec, pts, count, scanned);
 		return;
 	}
@@ -1742,22 +1930,114 @@ static void mp3_cue_prepare(decoder_t *dec) {
 	}
 }
 
+// The longest stretch of music a seek may leave dr_mp3 to decode, in seconds.
+//
+// dr_mp3 reaches a point it has no table entry for by decoding every frame up
+// to it -- from the start of the file when the point is behind it -- and it
+// does that in the playback thread, which runs at real-time priority on a
+// single core: an hour into a long MP3 that is half a minute with the music
+// stopped, the interface starved and the kernel's RT throttling stepping in.
+// Ten seconds of music is a fraction of a second; an index on a very long file
+// can space its points wider than that, so twice its spacing is allowed too.
+#define MP3_BRUTE_MAX_SECONDS 10
+
+// How much music dr_mp3 would decode to reach `target` with what is bound now.
+static uint64_t mp3_decode_run(decoder_t *dec, uint64_t target) {
+	drmp3 *mp3 = dec->impl.mp3;
+	if (target == 0) {
+		return 0; // straight to the start of the stream
+	}
+	if (mp3->pSeekPoints && mp3->seekPointCount > 0) {
+		uint64_t from = 0;
+		for (drmp3_uint32 i = 0; i < mp3->seekPointCount && mp3->pSeekPoints[i].pcmFrameIndex <= target; i++) {
+			from = mp3->pSeekPoints[i].pcmFrameIndex;
+		}
+		return target - from;
+	}
+	return target >= mp3->currentPCMFrame ? target - mp3->currentPCMFrame : target;
+}
+
+// Seeks an MP3. Without an index dr_mp3 decodes from where it is to where it
+// was asked, stalling the audio thread for seconds; with it, at most
+// MP3_INDEX_SECONDS are left to decode.
+//
+// `exact` is for the start of a CUE track, which has to land on the sample:
+// there a long decode is accepted rather than the approximate point a
+// variable bitrate gives (mp3_cue_prepare() has already made it rare).
+// Otherwise a seek that would still leave more than MP3_BRUTE_MAX_SECONDS to
+// decode takes a quick point, and with none to be had it is refused, leaving
+// the decoder where it was: a seek that does not happen is far better than
+// half a minute of silence and a frozen interface.
+static int mp3_seek(decoder_t *dec, uint64_t frame_index, bool exact) {
+	mp3_index_t *ix = &dec->mp3_index;
+	// The whole index, when the background build has finished it since the
+	// last seek -- it replaces the one cut short at a CUE track -- or when an
+	// earlier decoder built it for this same file.
+	if (ix->thread_started) {
+		mp3_index_take(dec);
+	}
+	if (ix->count == 0 && !ix->thread_started) {
+		mp3_index_from_kept(dec);
+	}
+	bool stale = ix->count > 0 && dec->growing && frame_index > ix->points[ix->count - 1].pcmFrameIndex &&
+				 mp3_available_bytes(dec) > ix->scanned_bytes;
+	long start = (long)dec->impl.mp3->streamStartOffset;
+	long avail = ix->count == 0 && !dec->growing ? mp3_available_bytes(dec) : 0;
+	if (ix->count == 0 && avail - start > MP3_ASYNC_BYTES) {
+		// A long file: the index is built in the background (see
+		// mp3_index_async()), and until then a quick point stands in for it.
+		// A constant bitrate needs no index at all.
+		if (!mp3_index_take(dec) && !mp3_probe_cbr(dec, start, avail)) {
+			mp3_index_async(dec, start, avail);
+		}
+	} else if (ix->count == 0 || stale) {
+		mp3_index_build(dec);
+	}
+
+	// The table this decoder owns, back in place of a quick one an earlier
+	// seek may have bound.
+	drmp3_bind_seek_table(dec->impl.mp3, ix->count, ix->count ? ix->points : NULL);
+
+	int rate = dec->sample_rate > 0 ? dec->sample_rate : 44100;
+	uint64_t limit = (uint64_t)rate * MP3_BRUTE_MAX_SECONDS;
+	uint64_t spaced = 2 * mp3_spacing(rate, dec->total_pcm_frames);
+	if (spaced > limit) {
+		limit = spaced;
+	}
+	if (mp3_decode_run(dec, frame_index) > limit) {
+		// On a variable bitrate the quick point is only near the music asked
+		// for, which a CUE track's start cannot take.
+		drmp3_seek_point p;
+		bool quick = (!exact || mp3_probe_cbr(dec, start, avail ? avail : mp3_available_bytes(dec))) &&
+					 mp3_quick_point(dec, frame_index, &p);
+		if (quick) {
+			ix->quick[0] = mp3_start_point(start);
+			ix->quick[1] = p;
+			drmp3_bind_seek_table(dec->impl.mp3, 2, ix->quick);
+		} else {
+			// The whole index will answer the next seek, if the file has one.
+			mp3_index_async(dec, start, avail ? avail : mp3_available_bytes(dec));
+			if (!exact) {
+				fprintf(stderr, "decode: mp3 seek to %.1f s refused: no point near it, and decoding up to it would "
+								"stall playback\n",
+						(double)frame_index / rate);
+				return 0;
+			}
+		}
+	}
+	return (int)drmp3_seek_to_pcm_frame(dec->impl.mp3, frame_index);
+}
+
 // The bitrate of the first header, plain -- on a VBR file too, where it is not
 // "the" bitrate but is still the only figure available without reading
 // everything.
 static int mp3_first_frame_kbps(decoder_t *dec) {
-	FILE *f = fopen(dec->file, "rb");
-	if (!f) {
+	long pos = 0;
+	unsigned char h[4];
+	if (!mp3_audio_start(dec, NULL, mp3_available_bytes(dec), &pos, h)) {
 		return 0;
 	}
-	unsigned char h[4] = {0};
-	int kbps = 0;
-	if (fseek(f, (long)dec->impl.mp3->streamStartOffset, SEEK_SET) == 0 && fread(h, 1, 4, f) == 4 &&
-		drmp3_hdr_valid(h)) {
-		kbps = (int)drmp3_hdr_bitrate_kbps(h);
-	}
-	fclose(f);
-	return kbps;
+	return (int)drmp3_hdr_bitrate_kbps(h);
 }
 
 // The average bitrate of the first frames, walking header to header inside the
@@ -1790,6 +2070,7 @@ static int mp3_head_average_kbps(decoder_t *dec, bool *uniform) {
 	}
 
 	long start = (long)dec->impl.mp3->streamStartOffset;
+	mp3_audio_start(dec, NULL, mp3_available_bytes(dec), &start, NULL);
 	size_t got = 0;
 	if (fseek(f, start, SEEK_SET) == 0) {
 		got = fread(head, 1, MP3_HEAD_BYTES, f);
@@ -1919,6 +2200,7 @@ static uint64_t mp3_cbr_estimate(decoder_t *dec) {
 	fclose(f);
 
 	long start = (long)dec->impl.mp3->streamStartOffset;
+	mp3_audio_start(dec, NULL, end, &start, NULL); // what comes before the first frame is no music
 	if (end <= start) {
 		return 0;
 	}
@@ -1940,12 +2222,15 @@ static decoder_t *decoder_open_cue(const char *sheet_path, int track, decode_for
 	if (!cue) {
 		return NULL;
 	}
-	if (!cue_parse(sheet_path, cue) || track < 1 || track > cue->track_count) {
+	// `track` is the number the sheet gives the track, which is not always
+	// its place in the list (see cue_track_index()).
+	int at = cue_parse(sheet_path, cue) ? cue_track_index(cue, track) : -1;
+	if (at < 0) {
 		free(cue);
 		return NULL;
 	}
-	uint64_t begin_ms = cue->tracks[track - 1].begin_ms;
-	uint64_t end_ms = cue->tracks[track - 1].end_ms;
+	uint64_t begin_ms = cue->tracks[at].begin_ms;
+	uint64_t end_ms = cue->tracks[at].end_ms;
 	char audio_path[sizeof(cue->audio_path)];
 	snprintf(audio_path, sizeof(audio_path), "%s", cue->audio_path);
 	free(cue);
@@ -1990,7 +2275,9 @@ static decoder_t *decoder_open_cue(const char *sheet_path, int track, decode_for
 	if (dec->format == DECODE_FORMAT_MP3) {
 		mp3_cue_prepare(dec);
 	}
-	if (begin > 0) {
+	if (begin > 0 && dec->format == DECODE_FORMAT_MP3) {
+		mp3_seek(dec, begin, true); // the start of a track lands on the sample
+	} else if (begin > 0) {
 		decoder_seek_to_frame(dec, 0); // seeks to cue_begin, see below
 	}
 	return dec;
@@ -2762,46 +3049,8 @@ int decoder_seek_to_frame(decoder_t *dec, uint64_t frame_index) {
 	}
 
 	switch (dec->format) {
-	case DECODE_FORMAT_MP3: {
-		// The index, built on the first seek. Without it dr_mp3 decodes from
-		// where it is to where it was asked, stalling the audio thread for
-		// seconds; with it, at most MP3_INDEX_SECONDS are left to decode.
-		mp3_index_t *ix = &dec->mp3_index;
-		// The whole index, when the background build has finished it since
-		// the last seek -- it replaces the one cut short at a CUE track -- or
-		// when an earlier decoder built it for this same file.
-		if (ix->thread_started) {
-			mp3_index_take(dec);
-		}
-		if (ix->count == 0 && !ix->thread_started) {
-			mp3_index_from_kept(dec);
-		}
-		bool stale = ix->count > 0 && dec->growing && frame_index > ix->points[ix->count - 1].pcmFrameIndex &&
-					 mp3_available_bytes(dec) > ix->scanned_bytes;
-		long start = (long)dec->impl.mp3->streamStartOffset;
-		long avail = ix->count == 0 && !dec->growing ? mp3_available_bytes(dec) : 0;
-		if (ix->count == 0 && avail - start > MP3_ASYNC_BYTES) {
-			// A long file: see mp3_index_async(). The index when the thread has
-			// finished it, otherwise a point worked out on the spot.
-			if (!mp3_index_take(dec)) {
-				drmp3_seek_point p;
-				bool quick = frame_index > 0 && mp3_quick_point(dec, frame_index, &p);
-				if (ix->cbr == 0 && !ix->failed) {
-					mp3_index_async(dec, start, avail);
-				}
-				if (quick) {
-					ix->quick[0] = mp3_start_point(start);
-					ix->quick[1] = p;
-					drmp3_bind_seek_table(dec->impl.mp3, 2, ix->quick);
-				} else {
-					drmp3_bind_seek_table(dec->impl.mp3, 0, NULL);
-				}
-			}
-		} else if (ix->count == 0 || stale) {
-			mp3_index_build(dec);
-		}
-		return (int)drmp3_seek_to_pcm_frame(dec->impl.mp3, frame_index);
-	}
+	case DECODE_FORMAT_MP3:
+		return mp3_seek(dec, frame_index, false);
 
 	case DECODE_FORMAT_FLAC:
 		return (int)drflac_seek_to_pcm_frame(dec->impl.flac, frame_index);

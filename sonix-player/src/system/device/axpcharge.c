@@ -252,6 +252,10 @@ static bool set_field(uint8_t reg, uint8_t mask, uint8_t target) {
 // rather than being demoted to 500 mA.
 #define TRIP_WITHIN_MS 3000 // VBUS gone this soon after the raise: a trip
 #define TRIP_REPLUG_MS 15000
+// Smart USB-C PD chargers briefly drop VBUS (~240 ms) when tcs1421_resume runs
+// on wake from mem suspend. Debounce VBUS absence once a wall charger has
+// survived past TRIP_WITHIN_MS so a resume blip does not reset CABLE_WALL.
+#define WALL_VBUS_DEBOUNCE_MS 2000
 
 typedef enum { CABLE_NONE, CABLE_UNKNOWN, CABLE_HOST, CABLE_WALL } cable_t;
 
@@ -290,6 +294,7 @@ static bool host_seen;		  // a host has talked on this cable: it stays a host un
 static bool wall_refused;	  // this port cut VBUS at 2000 mA: stay at 500 mA until it is pulled
 static bool vbus_seen;		  // VBUS at the last look
 static long long wall_since_ms; // when the cable was last taken for a wall charger
+static long long vbus_lost_since; // when VBUS first read absent on an established wall charger
 static long long tripped_ms;	  // when VBUS went away soon after a raise, 0 = it has not
 static char udc_state[32];	  // as last read, for the log
 static policy_t written = {-1, -1};
@@ -401,6 +406,15 @@ static bool vbus_live(void) {
 
 static cable_t look_at_cable(long long now) {
 	if (!vbus_live()) {
+		if (vbus_seen && cable == CABLE_WALL && now - wall_since_ms >= TRIP_WITHIN_MS) {
+			if (!vbus_lost_since) {
+				vbus_lost_since = now;
+			}
+			if (now - vbus_lost_since < WALL_VBUS_DEBOUNCE_MS) {
+				return CABLE_WALL;
+			}
+		}
+		vbus_lost_since = 0;
 		if (vbus_seen && cable == CABLE_WALL && now - wall_since_ms < TRIP_WITHIN_MS) {
 			tripped_ms = now;
 			printf("axpcharge: VBUS went away %lld ms after the raise to 2000 mA: the next cable within %d s "
@@ -413,6 +427,7 @@ static cable_t look_at_cable(long long now) {
 		snprintf(udc_state, sizeof(udc_state), "-");
 		return CABLE_NONE;
 	}
+	vbus_lost_since = 0;
 	if (!vbus_seen) {
 		// A new cable: what was learnt about the last one goes, unless it
 		// tripped the port just now.

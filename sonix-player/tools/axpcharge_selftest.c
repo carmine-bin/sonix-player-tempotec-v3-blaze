@@ -323,10 +323,19 @@ int main(int argc, char **argv) {
 	run(6000);
 	expect(0, 1500, 5, 21, "wall charger: REG16h found back at 500 mA, set again");
 
-	// Pulled: the defaults within a second, nothing written to the PMIC.
+	// Brief VBUS blink on an established wall charger (e.g. tcs1421_resume on a
+	// USB-C PD charger): stays at wall limits instead of dropping to 500 mA.
+	vbus = false;
+	run(1000);
+	expect(0, 1500, 5, 21, "wall charger: 1 s VBUS blink debounced, stays at wall limits");
+	vbus = true;
+	run(1000);
+	expect(0, 1500, 5, 21, "wall charger: VBUS back after blink, stays at wall limits");
+
+	// Pulled: after debounce, back to the driver's defaults, nothing written to the PMIC.
 	vbus = false;
 	regs[0x62] = 0x15;
-	run(1000);
+	run(3000);
 	expect(500, 780, 1, 21, "unplugged: the driver's defaults, REG62h left alone");
 	regs[0x16] = 0x01;
 	regs[0x62] = 0x0d;

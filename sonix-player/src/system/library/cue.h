@@ -53,9 +53,19 @@ typedef struct {
 	cue_track_t tracks[CUE_MAX_TRACKS];
 } cue_sheet_t;
 
-// Parses the sheet at `cue_path`. False when it is not a usable sheet: no
-// FILE, no track with an INDEX, or the audio file it names is not there.
+// Parses the sheet at `cue_path`, in whatever encoding it was written (UTF-8,
+// UTF-16 with or without a mark, Windows-1251/1252), every string in `out`
+// UTF-8. False when it is not a usable sheet: no FILE, no track with an INDEX,
+// or no audio file for it -- neither the one FILE names, nor (on a sheet over
+// one file) one named like the sheet or the only audio file beside it. Why is
+// written to stderr.
 bool cue_parse(const char *cue_path, cue_sheet_t *out);
+
+// Where the track the sheet numbers `number` (TRACK nn, the number in a
+// virtual path) sits in cue->tracks; -1 when there is none. Not number - 1: a
+// mixed-mode disc's audio starts at TRACK 02, and the second disc of a set is
+// often numbered on from the first.
+int cue_track_index(const cue_sheet_t *cue, int number);
 
 // True when the file name ends in ".cue" (case-insensitive).
 bool cue_is_sheet(const char *path);

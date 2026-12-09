@@ -1,7 +1,11 @@
 #include "cue.h"
 
+#include "src/system/library/charset.h"
+
 #include <ctype.h>
 #include <dirent.h>
+#include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,13 +13,14 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-// A .cue is a few dozen short lines, so one fixed buffer read with fgets is
-// the whole I/O strategy. The two caps below are not format limits, they are
-// the answer to a hand-written or corrupt file: a line longer than the buffer
-// keeps its first chunk and the rest is dropped, and a file that never stops
-// giving lines stops being read.
+// A .cue is a few dozen short lines, read whole and turned into UTF-8 before
+// anything else (see read_sheet()). The caps below are not format limits,
+// they are the answer to a hand-written or corrupt file: a line longer than
+// the buffer keeps its first chunk and the rest is dropped, and a file that
+// never stops giving lines stops being read.
 #define CUE_LINE_MAX 1024
 #define CUE_MAX_LINES 20000
+#define CUE_MAX_BYTES (256 * 1024)
 
 // 100000 minutes is ~69 days of audio: past this the timestamp is not a
 // timestamp, and stopping here keeps the millisecond maths far from overflow.
@@ -44,6 +49,42 @@ static const char *skip_ws(const char *s) {
 	return s;
 }
 
+// One line in the log for a sheet that is not followed, or followed only by
+// guessing, so that a report from a card says why. The same sheet is parsed by
+// the browser on every visit to its folder, by the library and by each track
+// opened, so a line already said recently is not said again.
+static void cue_note(const char *path, const char *fmt, ...) {
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static uint32_t said[16];
+	static unsigned next;
+
+	char msg[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+
+	uint32_t hash = 2166136261u;
+	for (const char *c = path; *c; c++) {
+		hash = (hash ^ (unsigned char)*c) * 16777619u;
+	}
+	for (const char *c = msg; *c; c++) {
+		hash = (hash ^ (unsigned char)*c) * 16777619u;
+	}
+	pthread_mutex_lock(&lock);
+	bool repeat = false;
+	for (unsigned i = 0; i < sizeof(said) / sizeof(said[0]) && !repeat; i++) {
+		repeat = said[i] == hash;
+	}
+	if (!repeat) {
+		said[next++ % (sizeof(said) / sizeof(said[0]))] = hash;
+	}
+	pthread_mutex_unlock(&lock);
+	if (!repeat) {
+		fprintf(stderr, "cue: %s: %s\n", path, msg);
+	}
+}
+
 // Copies the next whitespace-delimited word, upper-cased, and returns the
 // position just after it. Commands and keywords are compared case-insensitively
 // because sheets are written by hand as often as by a ripper.
@@ -64,9 +105,9 @@ static const char *next_keyword(const char *s, char *out, size_t size) {
 // known keyword is dropped, so a file genuinely called "my album WAVE.flac"
 // loses its last word but "song.wav" does not lose its name.
 static bool is_file_type_word(const char *word) {
-	static const char *types[] = {"WAVE", "MP3", "AIFF", "BINARY", "MOTOROLA",
-								  "FLAC", "APE", "WV", "OGG", "VORBIS", "AAC",
-								  "MP4", "M4A", "OPUS"};
+	static const char *types[] = {"WAVE", "WAV", "MP3", "AIFF", "AIF", "BINARY", "BIN", "MOTOROLA",
+								  "FLAC", "APE", "WV", "WAVPACK", "OGG", "VORBIS", "AAC", "MP4",
+								  "M4A", "ALAC", "OPUS", "DSF", "DFF", "TTA", "TAK", "WMA"};
 	for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
 		if (strcasecmp(word, types[i]) == 0) {
 			return true;
@@ -79,6 +120,31 @@ static bool is_file_type_word(const char *word) {
 // have to work, and the quoted form is the only one that can hold a trailing
 // keyword safely. `drop_type_word` is for FILE, where a bare name is followed
 // by the format token.
+// The length of a quotation mark at `s`, 0 when there is none: the plain one,
+// and the typographic ones a word processor or a Windows-1252 sheet leaves
+// (“…”, „…“, «…»).
+static size_t quote_open(const char *s) {
+	const unsigned char *u = (const unsigned char *)s;
+	if (u[0] == '"') {
+		return 1;
+	}
+	if (u[0] == 0xE2 && u[1] == 0x80 && (u[2] == 0x9C || u[2] == 0x9D || u[2] == 0x9E)) {
+		return 3;
+	}
+	return (u[0] == 0xC2 && u[1] == 0xAB) ? 2 : 0;
+}
+
+static size_t quote_close(const char *s) {
+	const unsigned char *u = (const unsigned char *)s;
+	if (u[0] == '"') {
+		return 1;
+	}
+	if (u[0] == 0xE2 && u[1] == 0x80 && (u[2] == 0x9C || u[2] == 0x9D)) {
+		return 3;
+	}
+	return (u[0] == 0xC2 && u[1] == 0xBB) ? 2 : 0;
+}
+
 static void read_value(const char *s, char *out, size_t size, bool drop_type_word) {
 	s = skip_ws(s);
 	if (size == 0) {
@@ -86,10 +152,11 @@ static void read_value(const char *s, char *out, size_t size, bool drop_type_wor
 	}
 	out[0] = '\0';
 
-	if (*s == '"') {
-		s++;
+	size_t open = quote_open(s);
+	if (open) {
+		s += open;
 		size_t n = 0;
-		while (*s && *s != '"') {
+		while (*s && !quote_close(s)) {
 			if (n + 1 < size) {
 				out[n++] = *s;
 			}
@@ -177,34 +244,56 @@ static bool file_exists(const char *path) {
 // FAT is case-insensitive but the sheet and the directory entry rarely agree
 // on case ("Album.WAV" against album.wav). The kernel's vfat mount is not
 // always forgiving, so the directory is scanned for a name that differs only
-// in case.
+// in case. The name exactly as asked wins over one that differs in case, and
+// what lands in `out` is always the spelling on the card: the library and the
+// browser recognise the claimed file by that name.
 static bool match_in_dir(const char *dir, const char *name, char *out, size_t size) {
 	DIR *d = opendir(dir);
 	if (!d) {
 		return false;
 	}
 
-	bool found = false;
+	char best[256] = "";
 	struct dirent *de;
-	while (!found && (de = readdir(d)) != NULL) {
-		if (strcasecmp(de->d_name, name) != 0) {
+	while ((de = readdir(d)) != NULL) {
+		if (strcasecmp(de->d_name, name) != 0 || strlen(de->d_name) >= sizeof(best)) {
 			continue;
 		}
-		if ((size_t)snprintf(out, size, "%s/%s", dir, de->d_name) < size && file_exists(out)) {
-			found = true;
+		if (!best[0] || strcmp(de->d_name, name) == 0) {
+			snprintf(best, sizeof(best), "%s", de->d_name);
+		}
+		if (strcmp(de->d_name, name) == 0) {
+			break;
 		}
 	}
 	closedir(d);
-	return found;
+	return best[0] && (size_t)snprintf(out, size, "%s/%s", dir, best) < size && file_exists(out);
+}
+
+// Every extension the player decodes (see decode_detect_format()), the
+// lossless ones first: a disc ripped to WAV and converted afterwards keeps the
+// better copy when both are there.
+static const char *const AUDIO_EXTS[] = {".flac", ".wav",  ".wave", ".wv",   ".ape",  ".alac", ".m4a",
+										 ".aif",  ".aiff", ".aifc", ".caf",  ".dsf",  ".dff",  ".mp3",
+										 ".ogg",  ".opus", ".aac"};
+#define AUDIO_EXT_COUNT ((int)(sizeof(AUDIO_EXTS) / sizeof(AUDIO_EXTS[0])))
+
+// Where `name` ranks in AUDIO_EXTS, -1 when it is not audio.
+static int audio_rank(const char *name) {
+	const char *dot = strrchr(name, '.');
+	for (int i = 0; dot && i < AUDIO_EXT_COUNT; i++) {
+		if (strcasecmp(dot, AUDIO_EXTS[i]) == 0) {
+			return i;
+		}
+	}
+	return -1;
 }
 
 // The audio a sheet names under another extension: a disc ripped to WAV with
 // its sheet and converted afterwards, the sheet still naming the .wav. Looks in
 // `dir` for a file with the same name before the dot, ignoring case, and one
-// of the extensions below, the earlier ones first.
+// of AUDIO_EXTS, the earlier ones first.
 static bool match_other_extension(const char *dir, const char *name, char *out, size_t size) {
-	static const char *const EXTS[] = {".flac", ".wav", ".wv", ".ape", ".m4a", ".alac", ".aif", ".aiff",
-									   ".mp3", ".ogg", ".opus", ".dsf", ".dff"};
 	const char *dot = strrchr(name, '.');
 	size_t stem = dot ? (size_t)(dot - name) : strlen(name);
 	if (stem == 0) {
@@ -218,38 +307,51 @@ static bool match_other_extension(const char *dir, const char *name, char *out, 
 	char found[256] = "";
 	struct dirent *de;
 	while ((de = readdir(d)) != NULL) {
-		if (strncasecmp(de->d_name, name, stem) != 0 || de->d_name[stem] != '.') {
+		if (strncasecmp(de->d_name, name, stem) != 0 || de->d_name[stem] != '.' || strchr(de->d_name + stem + 1, '.')) {
 			continue;
 		}
-		for (int i = 0; i < (int)(sizeof(EXTS) / sizeof(EXTS[0])); i++) {
-			if (strcasecmp(de->d_name + stem, EXTS[i]) == 0 && (best < 0 || i < best) &&
-				strlen(de->d_name) < sizeof(found)) {
-				best = i;
-				snprintf(found, sizeof(found), "%s", de->d_name);
-				break;
-			}
+		int rank = audio_rank(de->d_name);
+		if (rank >= 0 && (best < 0 || rank < best) && strlen(de->d_name) < sizeof(found)) {
+			best = rank;
+			snprintf(found, sizeof(found), "%s", de->d_name);
 		}
 	}
 	closedir(d);
 	return best >= 0 && (size_t)snprintf(out, size, "%s/%s", dir, found) < size && file_exists(out);
 }
 
-// Turns the FILE field into an absolute path on the card, or gives up.
-static bool resolve_audio(const char *cue_path, const char *field, char *out, size_t size) {
-	if (!field[0]) {
+// The only audio file in `dir`, when there is exactly one. What a player does
+// with "Album.cue" beside "01 - Album.flac" when the sheet says "CDImage.wav":
+// the sheet was written for the rip and renamed with it, or the rip was
+// renamed and the sheet was not, and either way there is nothing else it can
+// mean.
+static bool lone_audio(const char *dir, char *out, size_t size) {
+	DIR *d = opendir(dir);
+	if (!d) {
 		return false;
 	}
-
-	// Backslashes only ever arrive from a PC-written sheet, where they are
-	// separators; treating them as such is what makes basename_of work.
-	char rel[CUE_LINE_MAX];
-	copy_bounded(rel, sizeof(rel), field);
-	for (char *c = rel; *c; c++) {
-		if (*c == '\\') {
-			*c = '/';
+	int count = 0;
+	char found[256] = "";
+	struct dirent *de;
+	while (count < 2 && (de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.' || audio_rank(de->d_name) < 0 || strlen(de->d_name) >= sizeof(found)) {
+			continue;
 		}
+		char path[1024];
+		if ((size_t)snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >= sizeof(path) || !file_exists(path)) {
+			continue;
+		}
+		snprintf(found, sizeof(found), "%s", de->d_name);
+		count++;
 	}
+	closedir(d);
+	return count == 1 && (size_t)snprintf(out, size, "%s/%s", dir, found) < size;
+}
 
+// Turns the FILE field into an absolute path on the card, or gives up. With
+// `lone_ok` -- a sheet over a single file -- a FILE that matches nothing falls
+// back on the sheet's own name, then on the only audio file beside it.
+static bool resolve_audio(const char *cue_path, const char *field, bool lone_ok, char *out, size_t size) {
 	char dir[512];
 	copy_bounded(dir, sizeof(dir), cue_path);
 	char *slash = strrchr(dir, '/');
@@ -263,45 +365,70 @@ static bool resolve_audio(const char *cue_path, const char *field, char *out, si
 		copy_bounded(dir, sizeof(dir), ".");
 	}
 
-	// As written, relative to the sheet unless the sheet gives an absolute path.
-	if (rel[0] == '/') {
-		copy_bounded(out, size, rel);
-	} else if ((size_t)snprintf(out, size, "%s/%s", dir, rel) >= size) {
-		out[0] = '\0'; // did not fit: only the bare name can still work
+	// Backslashes only ever arrive from a PC-written sheet, where they are
+	// separators; treating them as such is what makes basename_of work.
+	char rel[CUE_LINE_MAX];
+	copy_bounded(rel, sizeof(rel), field);
+	for (char *c = rel; *c; c++) {
+		if (*c == '\\') {
+			*c = '/';
+		}
 	}
-	if (out[0] && file_exists(out)) {
-		return true;
-	}
-
-	// Same folder as the name asked for, ignoring case.
 	const char *base = basename_of(rel);
-	if (out[0]) {
-		char sub[512];
-		copy_bounded(sub, sizeof(sub), out);
-		char *sub_slash = strrchr(sub, '/');
-		if (sub_slash) {
+
+	if (rel[0]) {
+		// As written, relative to the sheet unless the sheet gives an absolute
+		// path; then the same folder ignoring case, which also puts the
+		// card's own spelling of the name in `out`.
+		char written[1024];
+		if (rel[0] == '/') {
+			copy_bounded(written, sizeof(written), rel);
+		} else if ((size_t)snprintf(written, sizeof(written), "%s/%s", dir, rel) >= sizeof(written)) {
+			written[0] = '\0'; // did not fit: only the bare name can still work
+		}
+		char *sub_slash = strrchr(written, '/');
+		if (written[0] && sub_slash) {
 			*sub_slash = '\0';
-			if (sub[0] == '\0') {
-				sub[0] = '/';
-				sub[1] = '\0';
-			}
-			if (match_in_dir(sub, sub_slash + 1, out, size)) {
+			bool found = match_in_dir(written[0] ? written : "/", sub_slash + 1, out, size);
+			*sub_slash = '/';
+			if (found) {
 				return true;
 			}
-			out[0] = '\0'; // match_in_dir may have left a partial path behind
+		}
+		// A folder that cannot be listed, but whose file opens.
+		if (written[0] && file_exists(written) && strlen(written) < size) {
+			copy_bounded(out, size, written);
+			return true;
+		}
+
+		// The bare name next to the sheet. Covers the stale absolute path a PC
+		// left behind, and sub-folders that no longer exist.
+		if (match_in_dir(dir, base, out, size)) {
+			return true;
+		}
+		if (match_other_extension(dir, base, out, size)) {
+			if (strcasecmp(basename_of(out), base) != 0) {
+				cue_note(cue_path, "FILE \"%s\" is not here, playing \"%s\" (same name, other format)", field,
+						 basename_of(out));
+			}
+			return true;
 		}
 	}
 
-	// Last resort: the bare name next to the sheet. Covers the stale absolute
-	// path a PC left behind, and sub-folders that no longer exist.
-	if ((size_t)snprintf(out, size, "%s/%s", dir, base) < size && file_exists(out)) {
-		return true;
-	}
-	if (match_in_dir(dir, base, out, size)) {
-		return true;
-	}
-	if (match_other_extension(dir, base, out, size)) {
-		return true;
+	if (lone_ok) {
+		// "Album.cue" beside "Album.flac", whatever FILE says; and foobar2000's
+		// "Album.flac.cue", named after the file it goes with.
+		char own[256];
+		copy_bounded(own, sizeof(own), basename_of(cue_path));
+		size_t len = strlen(own);
+		if (len > 4 && strcasecmp(own + len - 4, ".cue") == 0) {
+			own[len - 4] = '\0';
+		}
+		if ((audio_rank(own) >= 0 && match_in_dir(dir, own, out, size)) ||
+			match_other_extension(dir, basename_of(cue_path), out, size) || lone_audio(dir, out, size)) {
+			cue_note(cue_path, "FILE \"%s\" is not here, playing \"%s\" instead", field, basename_of(out));
+			return true;
+		}
 	}
 
 	out[0] = '\0';
@@ -621,6 +748,38 @@ static bool cue_parse_wav(const char *wav_path, cue_sheet_t *out) {
 	return true;
 }
 
+// The sheet as UTF-8, whatever it was written in: UTF-16 from a Windows tool,
+// Windows-1251 from a Russian ripper (EAC on a Russian Windows, what 4PDA
+// shares), Windows-1252 from a Western one. Every name in it has to come out
+// as the card spells it -- vfat hands out UTF-8 -- or FILE never matches the
+// audio beside it and every title is mojibake. NULL when it cannot be read.
+static char *read_sheet(const char *cue_path) {
+	FILE *f = fopen(cue_path, "rb");
+	if (!f) {
+		return NULL;
+	}
+	struct stat st;
+	size_t want = CUE_MAX_BYTES;
+	if (fstat(fileno(f), &st) == 0 && st.st_size >= 0 && (size_t)st.st_size < want) {
+		want = (size_t)st.st_size;
+	}
+	uint8_t *raw = malloc(want + 1);
+	if (!raw) {
+		fclose(f);
+		return NULL;
+	}
+	size_t got = fread(raw, 1, want, f);
+	fclose(f);
+
+	charset_t found = CHARSET_UTF8;
+	char *text = charset_text_to_utf8(raw, got, &found);
+	free(raw);
+	if (text && found != CHARSET_UTF8) {
+		cue_note(cue_path, "read as %s", charset_name(found));
+	}
+	return text;
+}
+
 bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 	if (!cue_path || !cue_path[0] || !out) {
 		return false;
@@ -633,63 +792,56 @@ bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 
 	memset(out, 0, sizeof(*out));
 
-	FILE *f = fopen(cue_path, "rb");
-	if (!f) {
+	char *text = read_sheet(cue_path);
+	if (!text) {
+		cue_note(cue_path, "cannot be read");
 		return false;
 	}
 
 	char file_field[CUE_LINE_MAX];
 	file_field[0] = '\0';
 	bool have_file = false;
+	int skipped_files = 0; // FILEs before the one the audio is in
 
 	// A track only counts once an INDEX 01 has placed it; TRACK on its own is
-	// a heading, and a heading with no offset cannot be played.
+	// a heading, and a heading with no offset cannot be played. A track with
+	// only an INDEX 00 is placed there: a sheet written by hand or by a tool
+	// that forgot 01 still says where the track is.
 	bool placed[CUE_MAX_TRACKS];
+	bool has_pregap[CUE_MAX_TRACKS];
+	uint64_t pregap_ms[CUE_MAX_TRACKS];
 	memset(placed, 0, sizeof(placed));
+	memset(has_pregap, 0, sizeof(has_pregap));
 
 	int count = 0;	  // tracks kept, placed or not
 	int current = -1; // index into out->tracks, -1 when the track was skipped
+	int data_tracks = 0;
 	// TITLE and PERFORMER mean the album before the first TRACK and the track
 	// after it. A skipped track (data, over the cap, unreadable number) still
 	// opens a track scope: its title belongs to it, not to the album.
 	bool in_track = false;
 
 	char line[CUE_LINE_MAX];
-	bool first_line = true;
-	bool discard_rest_of_line = false;
 	long lines = 0;
 
-	while (fgets(line, sizeof(line), f)) {
-		if (++lines > CUE_MAX_LINES) {
-			break;
+	// Lines end in LF, CRLF or -- in sheets from old Mac rippers -- a bare CR.
+	for (const char *p = text; *p && lines < CUE_MAX_LINES; lines++) {
+		size_t len = strcspn(p, "\r\n");
+		// An over-long line keeps its first chunk (a truncated TITLE is better
+		// than a lost one); the rest is never mistaken for a command.
+		size_t take = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+		memcpy(line, p, take);
+		line[take] = '\0';
+		p += len;
+		if (*p == '\r') {
+			p++;
 		}
-
-		size_t len = strlen(line);
-		bool complete = (len > 0 && line[len - 1] == '\n');
-
-		// An over-long line is read in chunks: the first chunk is parsed (a
-		// truncated TITLE is better than a lost one), the rest is thrown away
-		// so its tail is never mistaken for a command of its own.
-		if (discard_rest_of_line) {
-			discard_rest_of_line = !complete;
-			continue;
-		}
-		discard_rest_of_line = !complete;
-
-		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-			line[--len] = '\0';
-		}
-
-		const char *p = line;
-		if (first_line) {
-			first_line = false;
-			if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
-				p += 3; // UTF-8 BOM
-			}
+		if (*p == '\n') {
+			p++;
 		}
 
 		char command[16];
-		const char *args = next_keyword(p, command, sizeof(command));
+		const char *args = next_keyword(line, command, sizeof(command));
 		if (!command[0]) {
 			continue;
 		}
@@ -697,20 +849,35 @@ bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 		if (strcmp(command, "REM") == 0) {
 			parse_rem(args, out);
 		} else if (strcmp(command, "FILE") == 0) {
-			// One file per sheet is what a CD rip looks like. A second FILE
-			// means every offset after it is measured from a different zero,
-			// so parsing stops and what is already correct is kept. At most
-			// one track placed in the first file makes it a sheet over files
-			// split one per track (see cue_sheet_t.split).
+			char field[CUE_LINE_MAX];
+			read_value(args, field, sizeof(field), true);
 			if (have_file) {
 				int placed_count = 0;
 				for (int i = 0; i < count; i++) {
-					placed_count += placed[i] ? 1 : 0;
+					placed_count += (placed[i] || has_pregap[i]) ? 1 : 0;
 				}
+				// Nothing playable in the file before: the data track of a
+				// mixed-mode disc (FILE "game.bin" BINARY, TRACK 01 MODE1/2352)
+				// with the audio in the file after it. The offsets start again
+				// from this file's zero, and that is the file the sheet is over.
+				if (placed_count == 0) {
+					count = 0;
+					current = -1;
+					memset(placed, 0, sizeof(placed));
+					memset(has_pregap, 0, sizeof(has_pregap));
+					copy_bounded(file_field, sizeof(file_field), field);
+					skipped_files++;
+					continue;
+				}
+				// One file per sheet is what a CD rip looks like. A second FILE
+				// means every offset after it is measured from a different zero,
+				// so parsing stops and what is already correct is kept. At most
+				// one track placed in the first file makes it a sheet over files
+				// split one per track (see cue_sheet_t.split).
 				out->split = placed_count <= 1;
 				break;
 			}
-			read_value(args, file_field, sizeof(file_field), true);
+			copy_bounded(file_field, sizeof(file_field), field);
 			have_file = true;
 		} else if (strcmp(command, "TITLE") == 0) {
 			if (current >= 0) {
@@ -736,11 +903,12 @@ bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 			// it is skipped; a missing type is taken as audio, since sheets
 			// that omit it are audio-only rips.
 			if (type[0] && strcmp(type, "AUDIO") != 0) {
+				data_tracks++;
 				continue;
 			}
 			char *end = NULL;
 			long value = strtol(number, &end, 10);
-			if (end == number || value < 1 || value > 9999) {
+			if (end == number || value < 1 || value > CUE_MAX_TRACKS) {
 				continue;
 			}
 			if (count >= CUE_MAX_TRACKS) {
@@ -755,29 +923,41 @@ bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 			}
 			char number[16];
 			const char *rest = next_keyword(args, number, sizeof(number));
-			if (strtol(number, NULL, 10) != 1) {
-				continue; // INDEX 00 is the pre-gap, higher indexes are sub-cues
+			char *end = NULL;
+			long index = strtol(number, &end, 10);
+			uint64_t at = 0;
+			if (end == number || !parse_msf(rest, &at)) {
+				continue;
 			}
-			uint64_t begin = 0;
-			if (parse_msf(rest, &begin)) {
-				out->tracks[current].begin_ms = begin;
+			if (index == 1) {
+				out->tracks[current].begin_ms = at;
 				placed[current] = true;
+			} else if (index == 0) {
+				pregap_ms[current] = at; // the pre-gap: only a stand-in for a missing 01
+				has_pregap[current] = true;
 			}
+			// Higher indexes are sub-cues inside the track.
 		}
 		// Anything else (FLAGS, ISRC, SONGWRITER, CATALOG, PREGAP, POSTGAP,
 		// or a command from a newer ripper) is not needed here.
 	}
 
-	fclose(f);
+	free(text);
 
-	if (!have_file || count == 0) {
+	if (!have_file) {
+		cue_note(cue_path, "not followed: no FILE line");
 		return false;
 	}
 
-	// Drop the headings that never got an INDEX 01, closing the gaps so the
-	// array stays contiguous. Track numbers keep what the sheet wrote.
+	// Drop the headings that never got an INDEX 01 (or at least an 00),
+	// closing the gaps so the array stays contiguous. Track numbers keep what
+	// the sheet wrote.
 	int kept = 0;
 	for (int i = 0; i < count; i++) {
+		if (!placed[i] && has_pregap[i]) {
+			out->tracks[i].begin_ms = pregap_ms[i];
+			placed[i] = true;
+		}
 		if (!placed[i]) {
 			continue;
 		}
@@ -789,6 +969,7 @@ bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 	memset(&out->tracks[kept], 0, sizeof(out->tracks[0]) * (size_t)(CUE_MAX_TRACKS - kept));
 	out->track_count = kept;
 	if (kept == 0) {
+		cue_note(cue_path, "not followed: no audio TRACK with an INDEX 01 (%d track(s), %d data)", count, data_tracks);
 		return false;
 	}
 
@@ -804,10 +985,29 @@ bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 		}
 	}
 
-	if (!resolve_audio(cue_path, file_field, out->audio_path, sizeof(out->audio_path))) {
+	// The fallbacks that guess at the file (the only audio beside the sheet)
+	// are for a sheet over one file; a split sheet is not followed anyway.
+	if (!resolve_audio(cue_path, file_field, !out->split, out->audio_path, sizeof(out->audio_path))) {
+		cue_note(cue_path, "not followed: FILE \"%s\" is not next to the sheet%s", file_field,
+				 out->split ? "" : ", nor is a single audio file to take its place");
 		return false; // the sheet describes a file that is not on the card
 	}
+	if (skipped_files > 0) {
+		cue_note(cue_path, "mixed-mode sheet: the audio is in its FILE number %d", skipped_files + 1);
+	}
 	return true;
+}
+
+int cue_track_index(const cue_sheet_t *cue, int number) {
+	if (!cue) {
+		return -1;
+	}
+	for (int i = 0; i < cue->track_count; i++) {
+		if (cue->tracks[i].number == number) {
+			return i;
+		}
+	}
+	return -1;
 }
 
 // ---------------------------------------------------------------------------

@@ -1244,7 +1244,7 @@ static bool list_directory(const char *path, listing_t *out, cue_sheet_t *sheets
 		if (!is_dir) {
 			bool claimed = false;
 			for (size_t i = 0; i < claim_count && !claimed; i++) {
-				claimed = strcmp(claims[i], de->d_name) == 0;
+				claimed = strcasecmp(claims[i], de->d_name) == 0; // the card ignores case too
 			}
 			if (claimed) {
 				continue; // a sheet above already listed this file, track by track

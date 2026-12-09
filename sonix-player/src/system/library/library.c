@@ -4720,9 +4720,11 @@ static void cue_claim(const char *audio_path) {
 	pthread_mutex_unlock(&db_lock);
 }
 
+// Ignoring case, as the card does: a sheet that says "Album.WAV" claims
+// album.wav, which is the same file on FAT.
 static bool cue_claims(const char *path) {
 	for (int i = 0; i < cue_claimed_count; i++) {
-		if (strcmp(cue_claimed[i], path) == 0) {
+		if (strcasecmp(cue_claimed[i], path) == 0) {
 			return true;
 		}
 	}
@@ -4731,8 +4733,13 @@ static bool cue_claims(const char *path) {
 
 // Raised whenever what a sheet is taken to cut up changes: a row written under
 // another version is not believed, and its sheet is parsed again. Version 1: a
-// sheet over files split one per track claims none of them.
-#define CUE_STATE_VERSION 1
+// sheet over files split one per track claims none of them. Version 2: sheets
+// in UTF-16 or a Windows code page, a FILE that names nothing falling back on
+// the only audio file beside the sheet, mixed-mode discs. It also enters the
+// folder signature of every folder with a sheet in it (folder_sig_add()), so
+// that Detect changes looks at those folders again after an update instead of
+// leaving a sheet refused by older rules refused.
+#define CUE_STATE_VERSION 2
 
 // What CUE_STATE remembers of a sheet: the audio file it cuts up, valid for as
 // long as the sheet keeps the modification time and size it had. Only sheets
@@ -4793,6 +4800,8 @@ static void folder_sig_add(folder_sig_t *sig, const char *name, bool is_dir) {
 	}
 	if (is_dir) {
 		hash = (hash ^ '/') * 1099511628211ull;
+	} else if (cue_is_sheet(name) && CUE_STATE_VERSION > 1) {
+		hash = (hash ^ (uint64_t)CUE_STATE_VERSION) * 1099511628211ull;
 	}
 	sig->names += hash;
 	sig->entries++;

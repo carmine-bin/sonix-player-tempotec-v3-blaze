@@ -1,0 +1,96 @@
+#!/bin/sh
+#
+# Configure Wi-Fi MAC address (run in background right after cywdhd.ko loads).
+
+if [ -r /run/r1_wireless_type ] && [ "$(cat /run/r1_wireless_type)" != "bcm" ]; then
+	exit 0
+fi
+
+getmac() {
+	if [ -f /usr/data/macaddr.txt ]; then
+		macaddr=$(cat /usr/data/macaddr.txt | sed 's/[^0-9|a-z]//g')
+		if [ "${#macaddr}" = "12" ]; then
+			echo "${macaddr:0:2}:${macaddr:2:2}:${macaddr:4:2}:${macaddr:6:2}:${macaddr:8:2}:${macaddr:10:2}"
+			return 0
+		fi
+	fi
+
+	macaddr=$(get_burn_partition_macaddr.sh 2>/dev/null)
+	if [ $? = 0 ] && [ -n "$macaddr" ]; then
+		echo "${macaddr:0:2}:${macaddr:2:2}:${macaddr:4:2}:${macaddr:6:2}:${macaddr:8:2}:${macaddr:10:2}"
+		return 0
+	fi
+
+	if [ -f /sys/class/misc/efuse-string-version/dev ]; then
+		macaddr=$(cat /proc/jz/efuse/efuse_chip_id | sed 's/[^0-9|a-z]//g')
+		echo "d0:31:10:${macaddr:0:2}:${macaddr:2:2}:${macaddr:4:2}"
+		return 0
+	fi
+
+	if [ -f /proc/sys/kernel/random/uuid ]; then
+		macaddr=$(cat /proc/sys/kernel/random/uuid | sed 's/[^0-9|a-z]//g')
+		echo "d0:31:10:${macaddr:0:2}:${macaddr:2:2}:${macaddr:4:2}"
+		return 0
+	fi
+
+	exit 1
+}
+
+set_wifi_mac() {
+	count=0
+	while [ ! -e "/sys/class/net/wlan0/address" ]; do
+		if [ "$count" != "100" ]; then
+			count=$((count + 1))
+			sleep 0.03
+		else
+			exit 1
+		fi
+	done
+
+	wpa_conf=/usr/data/wpa_supplicant.conf
+	if [ ! -f "$wpa_conf" ]; then
+		echo "ctrl_interface=/var/run/wpa_supplicant" > "$wpa_conf"
+		echo "update_config=1" >> "$wpa_conf"
+		echo "country=GB" >> "$wpa_conf"
+	fi
+
+	macaddr=$(getmac)
+	if [ ! -f /usr/data/macaddr.txt ]; then
+		echo "$macaddr" > /usr/data/macaddr.txt
+	fi
+
+	ifconfig wlan0 hw ether "$macaddr"
+
+	if ifconfig -a | grep -q wlan1; then
+		ifconfig wlan1 hw ether "D2${macaddr#??}"
+	fi
+
+	if [ -e /sys/module/cywdhd/parameters/bcm_mac_address ]; then
+		echo "$macaddr" > /sys/module/cywdhd/parameters/bcm_mac_address
+	fi
+
+	if [ -e /sys/module/bcmdhd/parameters/bcm_mac_address ]; then
+		echo "$macaddr" > /sys/module/bcmdhd/parameters/bcm_mac_address
+	fi
+}
+
+case "$1" in
+	start)
+		# Already launched asynchronously right after cywdhd.ko in
+		# driver_default_init_script.sh; avoid blocking rcS.
+		[ -e /tmp/.wifi_loading ] && exit 0
+		[ -e /sys/class/net/wlan0/address ] && set_wifi_mac &
+		;;
+	start_bg)
+		set_wifi_mac
+		;;
+	stop)
+		wifi_down.sh
+		;;
+	*)
+		echo "Usage: $0 {start|stop}"
+		exit 1
+		;;
+esac
+
+exit 0

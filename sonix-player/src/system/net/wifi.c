@@ -307,9 +307,12 @@ static uint32_t now_ms(void) {
 // With bcm_wlbt_power (brcmfmac in place of cywdhd) wlan0 exists only while Wi-Fi
 // is on: wifi_on.sh powers the chip and loads the driver.
 #define WIFI_RADIO_POWER "/sys/devices/platform/bcm_wlbt_power/wifi_power"
+#define WIFI_LOADING_FLAG "/tmp/.wifi_loading"
 
 bool wifi_available(void) {
-	return access("/sys/class/net/" WIFI_IFACE, F_OK) == 0 || access(WIFI_RADIO_POWER, F_OK) == 0;
+	return access("/sys/class/net/" WIFI_IFACE, F_OK) == 0 ||
+		   access(WIFI_RADIO_POWER, F_OK) == 0 ||
+		   access(WIFI_LOADING_FLAG, F_OK) == 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +684,14 @@ static bool wait_for_supplicant(bool up) {
 static void do_power(bool on) {
 	char command[64];
 	char reply[128];
+
+	if (on) {
+		// Fast-boot init loads cywdhd.ko and configures the MAC address in the
+		// background; wait on the worker thread before bringing wlan0 up.
+		for (int waited = 0; waited < 5000 && access(WIFI_LOADING_FLAG, F_OK) == 0; waited += 50) {
+			sleep_ms(50);
+		}
+	}
 
 	if (have_sysserver()) {
 		snprintf(command, sizeof(command), on ? "WIFI:ON:%s" : "WIFI:OFF:%s", WIFI_IFACE);

@@ -1,0 +1,32 @@
+#!/bin/sh
+#
+# System D-Bus daemon: started in the background on boot (only Bluetooth uses it).
+
+[ -d /var/run/dbus ] || mkdir -p /var/run/dbus
+[ -d /var/lock/subsys ] || mkdir -p /var/lock/subsys
+[ -d /tmp/dbus ] || mkdir -p /tmp/dbus
+
+start_bg() {
+	dbus-uuidgen --ensure
+	dbus-daemon --system && touch /var/lock/subsys/dbus-daemon
+}
+
+case "$1" in
+  start)
+	nice -n 19 sh -c 'dbus-uuidgen --ensure && dbus-daemon --system && touch /var/lock/subsys/dbus-daemon' </dev/null >/dev/null 2>&1 &
+	;;
+  stop)
+	killall dbus-daemon 2>/dev/null
+	rm -f /var/lock/subsys/dbus-daemon /var/run/messagebus.pid
+	;;
+  restart|reload)
+	"$0" stop
+	start_bg
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart|reload}"
+	exit 1
+	;;
+esac
+
+exit 0

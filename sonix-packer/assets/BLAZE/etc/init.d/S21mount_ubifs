@@ -1,0 +1,23 @@
+#!/bin/sh
+#
+# Wait for the early background UBIFS userdata mount started in
+# driver_default_init_script.sh (two concurrent mount_ubifs.sh can erase mtd6).
+
+MOUNTING=/tmp/.userdata_mounting
+
+case "$1" in
+  start)
+	while [ -e "$MOUNTING" ]; do
+		sleep 0.02
+	done
+	grep -q " /usr/data ubifs " /proc/mounts || mount_ubifs.sh userdata /usr/data/
+	;;
+  stop|restart|reload)
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac
+
+exit 0

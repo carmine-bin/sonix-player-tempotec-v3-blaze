@@ -1,0 +1,27 @@
+#!/bin/sh
+#
+# Launch Sonix Player directly via sonix_launch on cold boot (skipping
+# sonix_player.sh's four /proc-scanning killall invocations).
+
+case "$1" in
+  start)
+	if [ -x /usr/bin/sonix_launch ] && [ -x /usr/bin/sonix_player ]; then
+		(
+			ulimit -s 1024
+			export MALLOC_ARENA_MAX=1
+			exec /usr/bin/sonix_launch /usr/bin/sonix_player
+		) &
+	elif [ -f /usr/bin/sonix_player.sh ]; then
+		( /usr/bin/sonix_player.sh & )
+	fi
+	;;
+  stop)
+	;;
+  restart|reload)
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
+
+exit 0

@@ -24,6 +24,11 @@ typedef enum {
 } audio_status_t;
 
 int audio_init();
+// Starts audio_init() on a background thread so ALSA mixer setup and any
+// remaining Blaze kernel audio module loading overlap with database/service
+// init; audio_init_async_wait() joins it before gui_init().
+void audio_init_async_start(void);
+void audio_init_async_wait(void);
 
 // Closes any currently playing file first.
 int audio_play(const char *filepath);

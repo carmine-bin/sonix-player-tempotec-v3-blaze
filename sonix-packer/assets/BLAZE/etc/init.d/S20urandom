@@ -1,0 +1,28 @@
+#!/bin/sh
+# Non-blocking urandom seed init for fast boot.
+
+[ -c /dev/urandom ] || exit 0
+
+case "$1" in
+	start|restart|reload)
+		nice -n 19 sh -c '
+			URANDOM_SEED="/var/lib/random-seed"
+			[ -r "/etc/default/urandom" ] && . "/etc/default/urandom"
+			if pool_bits=$(cat /proc/sys/kernel/random/poolsize 2>/dev/null); then
+				pool_size=$((pool_bits / 8))
+			else
+				pool_size=512
+			fi
+			if [ -f "$URANDOM_SEED" ]; then
+				dd if="$URANDOM_SEED" bs="$pool_size" of=/dev/urandom count=1 2>/dev/null
+			fi
+		' </dev/null >/dev/null 2>&1 &
+		;;
+	stop)
+		;;
+	*)
+		echo "Usage: $0 {start|stop|restart|reload}"
+		exit 1
+		;;
+esac
+exit 0

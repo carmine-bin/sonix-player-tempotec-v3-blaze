@@ -634,7 +634,114 @@ void gui_notify_power_menu(void) { gui_post(power_menu_async_cb, NULL); }
 		bootprof_mark(#init);                                                                                          \
 	} while (0)
 
+static gui_config_t *deferred_cfg;
+static int deferred_stage;
+static lv_timer_t *deferred_timer;
+
+static void gui_build_deferred_stage(int stage) {
+	gui_config_t *cfg = deferred_cfg;
+	if (!cfg) {
+		return;
+	}
+	switch (stage) {
+	case 0:
+		fonts_attach_fallbacks();
+		wifisettings_init(cfg);
+		wifitransfer_page_init(cfg); // after wifisettings: its "no Wi-Fi" row points there
+		airpodspage_init(cfg);		 // before btaudio: its AirPods row points at this page
+		btaudio_init(cfg);			 // before btsettings: its gear points at this page
+		btreceiverpage_init(cfg);	 // likewise, for the button beside the gear
+		btsettings_init(cfg);
+		wireless_init(cfg);
+		break;
+	case 1:
+		radiopage_init(cfg);
+		dacpage_init(cfg);
+		gearboyplay_init(cfg);	  // before the list: one of its rows leads here
+		gearboysettings_init(cfg); // before the page: its gear opens this
+		gearboypage_init(cfg);
+		flappybird_init(cfg);
+		metronomepage_init(cfg);
+		ebookreader_init(cfg);
+		ebookmarkspage_init(cfg);
+		ebooksettings_init(cfg);
+		ebookpage_init(cfg);
+		morepage_init(cfg);
+		textview_init(cfg);
+		imageview_init(cfg);
+		filespage_init(cfg);
+		streaming_init(cfg);
+		break;
+	case 2:
+		remap_init(cfg);
+		ccsettings_init(cfg);
+		kblayoutpage_init(cfg);
+		settings_init(cfg);
+		devoptions_init(cfg);
+		processespage_init(cfg);
+		systempage_init(cfg);
+		bootlogopage_init(cfg);
+		appearance_init(cfg);
+		language_init(cfg);
+		break;
+	case 3:
+		libraryscan_init(cfg);
+		search_init(cfg);
+		playlistpage_init(cfg);
+		audiobookextras_init(cfg);
+		audiobooks_init(cfg);
+		chapters_init(cfg);
+		lyricsearch_init(cfg);
+		powersettings_init(cfg);
+		timeset_init(cfg);
+		setupwifi_init(cfg);
+		break;
+	default:
+		break;
+	}
+}
+
+// Builds any remaining secondary pages synchronously (invoked by load_screen()
+// if the user navigates to a secondary page before incremental warm-up finishes).
+void gui_ensure_deferred_built(void) {
+	if (!deferred_cfg || deferred_stage >= 4) {
+		return;
+	}
+	if (deferred_timer) {
+		lv_timer_delete(deferred_timer);
+		deferred_timer = NULL;
+	}
+	while (deferred_stage < 4) {
+		int s = deferred_stage++;
+		gui_build_deferred_stage(s);
+	}
+}
+
+static void deferred_gui_timer_cb(lv_timer_t *t) {
+	if (!deferred_cfg || deferred_stage >= 4) {
+		deferred_timer = NULL;
+		lv_timer_delete(t);
+		return;
+	}
+	int s = deferred_stage++;
+	gui_build_deferred_stage(s);
+	if (deferred_stage >= 4) {
+		deferred_timer = NULL;
+		lv_timer_delete(t);
+	}
+}
+
+void gui_schedule_deferred_build(void) {
+	if (!deferred_cfg || deferred_stage >= 4 || deferred_timer) {
+		return;
+	}
+	deferred_timer = lv_timer_create(deferred_gui_timer_cb, 30, NULL);
+}
+
 void gui_init(gui_config_t *cfg) {
+	deferred_cfg = cfg;
+	deferred_stage = 0;
+	deferred_timer = NULL;
 	bootprof_group("gui");
 	// Colours first: every screen below styles itself from the active palette.
 	theme_init();
@@ -718,75 +825,23 @@ void gui_init(gui_config_t *cfg) {
 	BUILD(music_init);
 	BUILD(coverflow_init);
 
-	// wireless section: the two radio pages first, so the section's tiles
-	// have somewhere to point and the control centre's round buttons have a
-	// page to open on a long press.
-	BUILD(wifisettings_init);
-	BUILD(wifitransfer_page_init); // after wifisettings: its "no Wi-Fi" row points there
-	BUILD(airplay_page_init);		 // likewise
-	BUILD(dlna_page_init);		 // likewise: its "no Wi-Fi" row points there too
-	BUILD(sonixlink_page_init);	 // likewise
-	BUILD(airpodspage_init);		 // before btaudio: its AirPods row points at this page
-	BUILD(btaudio_init);			 // before btsettings: its gear points at this page
-	BUILD(btreceiverpage_init);	 // likewise, for the button beside the gear
-	BUILD(btsettings_init);
-	BUILD(wireless_init);
-
-	// streaming section: three services that are not implemented yet, so the
-	// page exists and is walkable but its tiles say so when tapped.
-	// radio before the section, so its tile has somewhere to point.
-	BUILD(radiopage_init);
-	BUILD(dacpage_init);
-	// After dacpage: the More section points at its pages.
-	BUILD(gearboyplay_init);  // before the list: one of its rows leads here
-	BUILD(gearboysettings_init); // before the page: its gear opens this
-	BUILD(gearboypage_init);
-	BUILD(flappybird_init);
-	BUILD(metronomepage_init);
-	// before morepage: the books tile opens the shelf, and the shelf opens the
-	// reader.
-	BUILD(ebookreader_init);
-	// before ebookpage: its corner button opens the bookmarks
-	BUILD(ebookmarkspage_init);
-	BUILD(ebooksettings_init); // likewise: the other corner button opens this
-	BUILD(ebookpage_init);
-	BUILD(morepage_init);
-	BUILD(textview_init);	 // before filespage: a text file tapped there opens here
-	BUILD(imageview_init); // likewise, for a picture
-	BUILD(filespage_init);
-	BUILD(streaming_init);
+	// Network receiver command pumps must be live from frame 1 so incoming
+	// AirPlay/DLNA/SonixLink connections work immediately; all other wireless,
+	// streaming, settings, ebook, and game pages build right after frame 1 via
+	// gui_ensure_deferred_built().
+	BUILD(airplay_page_init);
+	BUILD(dlna_page_init);
+	BUILD(sonixlink_page_init);
 
 	BUILD(player_init);
-
 	BUILD(browser_init);
 
-	// remap_init before settings_init: the key-remap row carries the pointer to
-	// its screen, which has to exist already. The control centre's order page
-	// is reached from the same page and has to exist for the same reason.
-	BUILD(remap_init);
-	BUILD(ccsettings_init);
-	BUILD(kblayoutpage_init); // the keyboard-language row on the same page
-	BUILD(settings_init);
-	BUILD(devoptions_init);
-	BUILD(processespage_init); // the processes page the devoptions entry opens
-	// after devoptions: the system entry opens the page that can unlock it
-	BUILD(systempage_init);
-	BUILD(bootlogopage_init); // before appearance: its row carries the screen
-	BUILD(appearance_init);
-	BUILD(language_init);
-	BUILD(libraryscan_init);
 	BUILD(msebsettings_init); // before musicsettings: the MSEB page hangs its gear off it
-	BUILD(eqsettings_init);	// and the equalizer page hangs its own off this
-	BUILD(peqsettings_init); // the parametric page hangs its preset screen off the gear
-	BUILD(peqautoeq_init);  // the waveform entry on that page searches AutoEq profiles
+	BUILD(eqsettings_init);	  // and the equalizer page hangs its own off this
+	BUILD(peqsettings_init);  // the parametric page hangs its preset screen off the gear
+	BUILD(peqautoeq_init);	  // the waveform entry on that page searches AutoEq profiles
 	BUILD(musicsettings_init);
-	BUILD(search_init);
 	BUILD(medialist_init);
-	BUILD(playlistpage_init);
-	BUILD(audiobookextras_init); // the bookmarks and summary pages
-	BUILD(audiobooks_init);
-	BUILD(chapters_init);
-	BUILD(lyricsearch_init);
 	BUILD(trackmenu_init);
 
 	// The leftward swipe that pulls the player in works on the browsing pages
@@ -832,7 +887,6 @@ void gui_init(gui_config_t *cfg) {
 	BUILD(quickpanel_init); // above the pages, under the popover/power menu
 	popover_init(); // last: its veil must sit above the other top-layer chrome
 	bootprof_mark("popover_init");
-	BUILD(powersettings_init);
 	BUILD(confirm_init);
 	BUILD(toast_init);
 	BUILD(lowbattery_init);
@@ -913,27 +967,15 @@ void gui_init(gui_config_t *cfg) {
 	BUILD(volume_overlay_init);
 	BUILD(powermenu_init);
 
-	// On a first boot the clock panel comes straight up over everything else:
-	// with no network and an RTC that has never been written, the player has no
-	// way to know the time, and nothing it timestamps can be trusted until it
-	// does.
-	BUILD(timeset_init);
-
-	// A player that has never run asks two questions, in this order: which
-	// language, then what time it is. That way the clock panel is already in
-	// the language just chosen -- and being asked to dial in a date in a
-	// language you cannot read is a poor way to meet a device. Confirming the
-	// language brings the clock up itself, so the two only chain here on the
-	// path where the language has already been answered before.
+	// First-boot greeting. On a normal boot the secondary pages (including
+	// language, timeset, setupwifi) are built right after the first frame; on a
+	// first-ever boot we build them synchronously so the wizard is ready at once.
 	BUILD(welcome_init);
-	BUILD(setupwifi_init); // the step between the language and the clock
-
-	// Ahead of everything else, and only on a device that has never been booted:
-	// the greeting. Its button opens the language picker itself, which in turn
-	// opens the clock, so only the first door is entered from here.
 	if (language_needed()) {
+		gui_ensure_deferred_built();
 		welcome_show_first_boot();
 	} else if (timeset_needed()) {
+		gui_ensure_deferred_built();
 		timeset_show();
 	}
 

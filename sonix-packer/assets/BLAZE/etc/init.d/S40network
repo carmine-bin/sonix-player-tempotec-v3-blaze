@@ -1,0 +1,21 @@
+#!/bin/sh
+#
+# Bring up loopback directly without ifupdown overhead.
+
+case "$1" in
+  start)
+	ifconfig lo 127.0.0.1 up
+	;;
+  stop)
+	ifconfig lo down 2>/dev/null
+	;;
+  restart|reload)
+	ifconfig lo 127.0.0.1 up
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart|reload}"
+	exit 1
+	;;
+esac
+
+exit 0

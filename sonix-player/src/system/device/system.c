@@ -826,8 +826,31 @@ static void unmount_sd(storage_config_t *storage_cfg) {
 	force_unmount(sd_root);
 }
 
+static pthread_t premount_thread;
+static bool premount_started = false;
+
+static void *storage_premount_thread_func(void *arg) {
+	storage_config_t *cfg = (storage_config_t *)arg;
+	mount_sd(cfg, NULL);
+	return NULL;
+}
+
+void storage_premount_start(storage_config_t *storage_cfg) {
+	if (premount_started || !storage_cfg || !storage_cfg->manage_mount) {
+		return;
+	}
+	if (pthread_create(&premount_thread, NULL, storage_premount_thread_func, storage_cfg) == 0) {
+		premount_started = true;
+	}
+}
+
 static void check_and_mount_existing_sd(storage_config_t *storage_cfg, const system_runtime_t *runtime) {
-	mount_sd(storage_cfg, runtime);
+	if (premount_started) {
+		pthread_join(premount_thread, NULL);
+		premount_started = false;
+	} else {
+		mount_sd(storage_cfg, runtime);
+	}
 
 	if (!storage_cfg->manage_mount) {
 		return; // host build: the browser reads an ordinary folder
@@ -2734,7 +2757,7 @@ void system_start_services(system_config_t *cfg, system_notification_cb_t notifi
 	start_bt_input_scanner();
 
 	// --- Audio ---
-	audio_init();
+	audio_init_async_start();
 
 	initialized = true;
 }

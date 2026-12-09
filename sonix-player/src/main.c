@@ -1926,6 +1926,7 @@ static struct {
 
 static void *bootanim_thread_func(void *arg) {
 	(void)arg;
+	thread_be_background("bootanim");
 	bootanim_frames = bootanim_play(bootanim_args.fb, bootanim_args.w, bootanim_args.h);
 	return NULL;
 }
@@ -2490,6 +2491,29 @@ static void *tls_warm_thread(void *arg) {
 	return NULL;
 }
 
+static void *adb_usb_boot_thread(void *arg) {
+	(void)arg;
+	thread_be_background("adb+usb boot");
+	adb_apply_saved_state();
+#ifndef HOST_BUILD
+	usb_start(storage_sd_device(), storage_sd_root());
+#endif
+	return NULL;
+}
+
+static void adb_boot_start_cb(lv_timer_t *t) {
+	(void)t;
+	pthread_t th;
+	if (pthread_create(&th, NULL, adb_usb_boot_thread, NULL) == 0) {
+		pthread_detach(th);
+	} else {
+		adb_apply_saved_state();
+#ifndef HOST_BUILD
+		usb_start(storage_sd_device(), storage_sd_root());
+#endif
+	}
+}
+
 static void tls_warm_start_cb(lv_timer_t *t) {
 	(void)t;
 	pthread_t tls_thread;
@@ -2585,6 +2609,23 @@ int main(int argc, char **argv) {
 	factoryreset_clear_stock_data(first_start);
 #endif
 
+	// Start mounting the microSD card on a worker thread immediately so its
+	// exFAT/FAT mount I/O (~320 ms) overlaps with lang_init, lv_init, display
+	// init, and fonts_init; system_start_services() joins it before anything
+	// touches the card.
+	storage_config_t storage_cfg = {
+		// Both NULL: the player probes the block devices and the mount-point
+		// names the stock firmware uses and reports what it found in the log.
+		.device = NULL,
+		.mount_point = NULL,
+#ifdef HOST_BUILD
+		.manage_mount = false, // never touch the developer's own filesystem
+#else
+		.manage_mount = true,
+#endif
+	};
+	storage_premount_start(&storage_cfg);
+
 	// The reader's own file, beside the settings. SONIX_EBOOK_CONFIG moves it for
 	// the host build the same way SONIX_CONFIG moves the other one; with neither
 	// set on the host both stay unset and the reader keeps its state in memory
@@ -2620,7 +2661,6 @@ int main(int argc, char **argv) {
 	// the end of every track.
 	audio_set_gapless(config_get_int("audio", "gapless", 0) != 0);
 	clock_init();
-	adb_apply_saved_state();
 	// The buttons on the headset cable: the kernel module starts disabled and
 	// only remembers what was last written to it, so the configured state has
 	// to be written back on every boot, on or off.
@@ -2628,7 +2668,7 @@ int main(int argc, char **argv) {
 	// What the three side keys do: the table is read once here, and the key
 	// threads consult it on every press.
 	keymap_init();
-	bootprof_mark("clock, adb, headset, keymap");
+	bootprof_mark("clock, headset, keymap");
 
 	// The streaming services' application keys, and Qobuz with them. Before
 	// the GUI builds its pages, because the Qobuz page is drawn one way or
@@ -2678,56 +2718,10 @@ int main(int argc, char **argv) {
 	// taking over that job, which is what manage_mount does; the player still
 	// stays out of the way if it finds the card already mounted.
 	bootprof_mark("display, boot animation start");
-	storage_config_t storage_cfg = {
-		// Both NULL: the player probes the block devices and the mount-point
-		// names the stock firmware uses and reports what it found in the log.
-		.device = NULL,
-		.mount_point = NULL,
-#ifdef HOST_BUILD
-		.manage_mount = false, // never touch the developer's own filesystem
-#else
-		.manage_mount = true,
-#endif
-	};
-
-#ifdef HOST_BUILD
-	// A PC has no battery here, so the status bar would always show an empty
-	// shell. Point these at any two files to fake one while working on the UI:
-	//   echo 80 > /tmp/cap; echo Charging > /tmp/stat
-	//   SONIX_BATTERY_CAPACITY=/tmp/cap SONIX_BATTERY_STATUS=/tmp/stat ./sonix_player_host
-	battery_config_t battery_cfg = {
-		.battery_capacity_file = getenv("SONIX_BATTERY_CAPACITY"),
-		.battery_status_file = getenv("SONIX_BATTERY_STATUS"),
-	};
-#else
-	// Both NULL: the player enumerates /sys/class/power_supply and picks the
-	// battery and the chargers out by their `type`, the same way the stock
-	// firmware does. Hardcoding "battery" and "mp2731-charger" would work today
-	// and break on the next revision.
-	battery_config_t battery_cfg = {
-		.battery_capacity_file = NULL,
-		.battery_status_file = NULL,
-	};
-#endif
-
-	system_config_t system_cfg = {
-		.battery_cfg = &battery_cfg,
-		.storage_cfg = &storage_cfg,
-	};
-
-	system_start_services(&system_cfg, post_gui_popup, NULL);
-	bootprof_mark("system_start_services");
-
-#ifndef HOST_BUILD
-	logging_attach_sd(storage_sd_root());
-	btlog_card_attach(storage_sd_root());
-	// Now that the log is on the card: whatever the kernel said about the
-	// previous run, which is the only place a SIGKILL leaves a trace.
-	logging_report_previous_run();
-#endif
-	bootprof_mark("log to card, previous run");
 
 	// The panel: the model, not the framebuffer. See panel_size().
+	// Computed together with fonts_init() before joining the background SD
+	// mount so ~260 ms of font loading overlaps with exFAT mount I/O.
 	int panel_w = 0, panel_h = 0;
 #ifndef HOST_BUILD
 	int fb_w = (int)lv_display_get_horizontal_resolution(disp);
@@ -2778,6 +2772,43 @@ int main(int argc, char **argv) {
 	}
 
 	bootprof_mark("fonts_init");
+
+#ifdef HOST_BUILD
+	// A PC has no battery here, so the status bar would always show an empty
+	// shell. Point these at any two files to fake one while working on the UI:
+	//   echo 80 > /tmp/cap; echo Charging > /tmp/stat
+	//   SONIX_BATTERY_CAPACITY=/tmp/cap SONIX_BATTERY_STATUS=/tmp/stat ./sonix_player_host
+	battery_config_t battery_cfg = {
+		.battery_capacity_file = getenv("SONIX_BATTERY_CAPACITY"),
+		.battery_status_file = getenv("SONIX_BATTERY_STATUS"),
+	};
+#else
+	// Both NULL: the player enumerates /sys/class/power_supply and picks the
+	// battery and the chargers out by their `type`, the same way the stock
+	// firmware does. Hardcoding "battery" and "mp2731-charger" would work today
+	// and break on the next revision.
+	battery_config_t battery_cfg = {
+		.battery_capacity_file = NULL,
+		.battery_status_file = NULL,
+	};
+#endif
+
+	system_config_t system_cfg = {
+		.battery_cfg = &battery_cfg,
+		.storage_cfg = &storage_cfg,
+	};
+
+	system_start_services(&system_cfg, post_gui_popup, NULL);
+	bootprof_mark("system_start_services");
+
+#ifndef HOST_BUILD
+	logging_attach_sd(storage_sd_root());
+	btlog_card_attach(storage_sd_root());
+	// Now that the log is on the card: whatever the kernel said about the
+	// previous run, which is the only place a SIGKILL leaves a trace.
+	logging_report_previous_run();
+#endif
+	bootprof_mark("log to card, previous run");
 	gui_config_t gui_cfg = {
 		.screen_width = (uint32_t)panel_w,
 		.screen_height = (uint32_t)panel_h,
@@ -2923,7 +2954,8 @@ int main(int argc, char **argv) {
 	// audiobook and podcast pages read their switch and their wheels while
 	// they are built, and read before this they all say off, 0 minutes.
 	sleeptimer_init();
-	bootprof_mark("sonixlink, sleeptimer");
+	audio_init_async_wait();
+	bootprof_mark("sonixlink, sleeptimer, audio_wait");
 
 	gui_init(&gui_cfg);
 
@@ -3001,16 +3033,17 @@ int main(int argc, char **argv) {
 	// the transport commands it receives are sent onto the GUI thread; it does
 	// nothing at all until Bluetooth is switched on.
 	bootprof_mark("volume and track restore");
+#ifndef HOST_BUILD
+	// Signal the boot animation thread to stop early so it finishes its current
+	// frame during power_init() and bootanim_finish() joins with ~0 ms wait.
+	if (bootanim_running) {
+		bootanim_stop();
+	}
+#endif
 	btplayer_init();
 
 	// The status LED: aqua from power-on, exactly like the stock firmware.
 	led_init();
-
-#ifndef HOST_BUILD
-	// USB mass storage: hand the card to a PC when one is attached, exactly
-	// like the stock firmware (see usb.h).
-	usb_start(storage_sd_device(), storage_sd_root());
-#endif
 
 	// power / display idle management (backlight, screen-off, SoC suspend).
 	// On the host build every device path is left NULL so nothing touches the
@@ -3121,6 +3154,10 @@ int main(int argc, char **argv) {
 		frameprof_pass_end();
 		if (!bootprof_reported) {
 			bootprof_first_pass();
+			// First frame is now painted on screen; schedule incremental
+			// construction of secondary pages and background ADB/USB setup.
+			gui_schedule_deferred_build();
+			lv_timer_set_repeat_count(lv_timer_create(adb_boot_start_cb, 150, NULL), 1);
 		}
 		wakeprof_pass_end();
 		power_keep_animations_paused();

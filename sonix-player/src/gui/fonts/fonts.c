@@ -232,24 +232,9 @@ static void raise_face(lv_font_t *face, int size, int per_mille) {
 	face->get_glyph_dsc = raised_glyph_dsc;
 }
 
-// One size as the interface draws it: the main face with the other scripts
-// chained behind. NULL when the main face cannot be opened.
-static lv_font_t *open_chain(const ui_font_t *ui, int size) {
-	// The face this size draws from. The bold heading font uses the bold
-	// file when the firmware has one; the regular stands in otherwise,
-	// which reads fine at heading sizes even if it is not actually heavier.
-	lv_font_t *head = NULL;
-	if (ui->bold && bold_file) {
-		head = open_face(bold_file, size);
-	}
-	if (!head) {
-		head = open_face(regular_file, size);
-	}
-	if (!head) {
-		fprintf(stderr, "fonts: cannot open %s at %dpx\n", regular_file, size);
-		return NULL;
-	}
+static bool fallbacks_attached[2];
 
+static void attach_fallbacks_to(lv_font_t *head, const ui_font_t *ui, int size) {
 	freetype_glyph_dsc = head->get_glyph_dsc;
 	lv_font_t *tail = head;
 
@@ -300,12 +285,62 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 			tail->fallback = again;
 		}
 	}
+}
+
+// One size as the interface draws it: the main face with the other scripts
+// chained behind (or main face only when `with_fallbacks` is false so boot
+// skips ~75 secondary FreeType opens until right after Frame 1).
+static lv_font_t *open_chain(const ui_font_t *ui, int size, bool with_fallbacks) {
+	// The face this size draws from. The bold heading font uses the bold
+	// file when the firmware has one; the regular stands in otherwise,
+	// which reads fine at heading sizes even if it is not actually heavier.
+	lv_font_t *head = NULL;
+	if (ui->bold && bold_file) {
+		head = open_face(bold_file, size);
+	}
+	if (!head) {
+		head = open_face(regular_file, size);
+	}
+	if (!head) {
+		fprintf(stderr, "fonts: cannot open %s at %dpx\n", regular_file, size);
+		return NULL;
+	}
+
+	if (with_fallbacks) {
+		attach_fallbacks_to(head, ui, size);
+	}
 	return head;
+}
+
+static bool lang_needs_fallback_at_boot(const char *lang) {
+	if (!lang || !lang[0]) {
+		return true;
+	}
+	return strcmp(lang, FONTS_JAPANESE_LANGUAGE) == 0 || strcmp(lang, "Korean") == 0 ||
+		   strcmp(lang, "Thai") == 0 || strcmp(lang, "Arabic") == 0 ||
+		   strcmp(lang, "ja") == 0 || strcmp(lang, "ko") == 0 ||
+		   strcmp(lang, "th") == 0 || strcmp(lang, "ar") == 0;
+}
+
+static void update_summary(void) {
+	int len = snprintf(summary, sizeof(summary), "%s%s%s", basename_of(regular_file), bold_file ? ", " : "",
+					   bold_file ? basename_of(bold_file) : "");
+	const char *sep = ", ";
+	if (japanese.used && len > 0 && (size_t)len < sizeof(summary)) {
+		len += snprintf(summary + len, sizeof(summary) - (size_t)len, "%s%s", sep, japanese.name);
+		sep = " + ";
+	}
+	for (size_t i = 0; i < SCRIPT_COUNT && len > 0 && (size_t)len < sizeof(summary); i++) {
+		if (scripts[i].used) {
+			len += snprintf(summary + len, sizeof(summary) - (size_t)len, "%s%s", sep, scripts[i].name);
+			sep = " + ";
+		}
+	}
 }
 
 // Fills sets[large]. The heap fonts FreeType creates are kept on purpose:
 // their dsc is what the copies draw through.
-static bool build_set(bool large) {
+static bool build_set(bool large, bool with_fallbacks) {
 	if (set_built[large]) {
 		return true;
 	}
@@ -316,14 +351,29 @@ static bool build_set(bool large) {
 			sets[large][i] = sets[!large][i];
 			continue;
 		}
-		lv_font_t *head = open_chain(ui, ui_px(size));
+		lv_font_t *head = open_chain(ui, ui_px(size), with_fallbacks);
 		if (!head) {
 			return false;
 		}
 		sets[large][i] = *head;
 	}
 	set_built[large] = true;
+	fallbacks_attached[large] = with_fallbacks;
 	return true;
+}
+
+void fonts_attach_fallbacks(void) {
+	if (!regular_file || !set_built[large_text] || fallbacks_attached[large_text]) {
+		return;
+	}
+	for (size_t i = 0; i < UI_FONT_COUNT; i++) {
+		const ui_font_t *ui = &ui_fonts[i];
+		int size = drawn_size(ui->size, large_text);
+		attach_fallbacks_to(&sets[large_text][i], ui, ui_px(size));
+		*ui_fonts[i].font = sets[large_text][i];
+	}
+	fallbacks_attached[large_text] = true;
+	update_summary();
 }
 
 bool fonts_init(void) {
@@ -343,7 +393,8 @@ bool fonts_init(void) {
 	}
 
 	large_text = config_get_int("ui", "text_size", FONTS_TEXT_NORMAL) == FONTS_TEXT_LARGE;
-	if (!build_set(large_text)) {
+	bool eager_fallbacks = lang_needs_fallback_at_boot(lang_current());
+	if (!build_set(large_text, eager_fallbacks)) {
 		return false;
 	}
 	// Fill the static objects the interface points at.
@@ -353,19 +404,7 @@ bool fonts_init(void) {
 
 	// Records the actual file names, so the log shows which container this
 	// firmware ships.
-	int len = snprintf(summary, sizeof(summary), "%s%s%s", basename_of(regular_file), bold_file ? ", " : "",
-					   bold_file ? basename_of(bold_file) : "");
-	const char *sep = ", ";
-	if (japanese.used && len > 0 && (size_t)len < sizeof(summary)) {
-		len += snprintf(summary + len, sizeof(summary) - (size_t)len, "%s%s", sep, japanese.name);
-		sep = " + ";
-	}
-	for (size_t i = 0; i < SCRIPT_COUNT && len > 0 && (size_t)len < sizeof(summary); i++) {
-		if (scripts[i].used) {
-			len += snprintf(summary + len, sizeof(summary) - (size_t)len, "%s%s", sep, scripts[i].name);
-			sep = " + ";
-		}
-	}
+	update_summary();
 
 	char from[256];
 	snprintf(from, sizeof(from), "%.*s", (int)(basename_of(regular_file) - regular_file - 1), regular_file);
@@ -446,10 +485,11 @@ static void rescale_labels(lv_obj_t *obj, const int32_t *old_line) {
 }
 
 bool fonts_set_large_text(bool large) {
+	fonts_attach_fallbacks();
 	if (large == large_text) {
 		return true;
 	}
-	if (!build_set(large)) {
+	if (!build_set(large, true)) {
 		return false;
 	}
 
@@ -476,6 +516,7 @@ bool fonts_set_large_text(bool large) {
 }
 
 void fonts_set_language(const char *name) {
+	fonts_attach_fallbacks();
 	bool japanese_now = name && strcmp(name, FONTS_JAPANESE_LANGUAGE) == 0;
 	if (japanese_now == japanese_ui) {
 		return;

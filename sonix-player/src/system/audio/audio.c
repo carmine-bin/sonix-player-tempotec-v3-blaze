@@ -4659,10 +4659,23 @@ static bool playback_reader_should_abort(void) {
 	return out;
 }
 
+#define AUDIO_LOADING_FLAG "/tmp/.audio_loading"
+
+static pthread_t audio_init_thread;
+static bool audio_init_async_started = false;
+
 int audio_init(void) {
 	static bool initialized = false;
 	if (initialized)
 		return 0;
+
+#ifndef HOST_BUILD
+	// Fast-boot init finishes loading HBC3000/AK4493/sound-card in parallel
+	// with sonix_player startup; wait here if it is still wrapping up.
+	for (int waited = 0; waited < 3000 && access(AUDIO_LOADING_FLAG, F_OK) == 0; waited += 15) {
+		usleep(15000);
+	}
+#endif
 
 	growfile_set_reader_abort_cb(playback_reader_should_abort);
 	playback_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -4693,6 +4706,30 @@ int audio_init(void) {
 
 	initialized = true;
 	return 0;
+}
+
+static void *audio_init_thread_func(void *arg) {
+	(void)arg;
+	audio_init();
+	return NULL;
+}
+
+void audio_init_async_start(void) {
+	if (audio_init_async_started) {
+		return;
+	}
+	if (pthread_create(&audio_init_thread, NULL, audio_init_thread_func, NULL) == 0) {
+		audio_init_async_started = true;
+	} else {
+		audio_init();
+	}
+}
+
+void audio_init_async_wait(void) {
+	if (audio_init_async_started) {
+		pthread_join(audio_init_thread, NULL);
+		audio_init_async_started = false;
+	}
 }
 
 int audio_play(const char *filepath) {

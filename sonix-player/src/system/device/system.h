@@ -57,6 +57,11 @@ void system_suppress_charging(bool suppressed);
 
 void system_start_services(system_config_t *cfg, system_notification_cb_t notification_cb, void *user_data);
 
+// Starts mounting the microSD card on a background thread early during boot so
+// exFAT/FAT mount I/O overlaps with lv_init(), display init, and fonts_init().
+// system_start_services() joins this thread before opening anything on the card.
+void storage_premount_start(storage_config_t *storage_cfg);
+
 // The directory the card ended up mounted on, valid once
 // system_start_services() has returned. This is what the file browser should
 // read: hardcoding a path guesses wrong on firmwares that arrange the

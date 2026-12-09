@@ -61,6 +61,10 @@ extern lv_font_t font_ui_72; // the screensaver's clock, nothing else is this bi
 // Returns false when the default face could not be opened at all -- nothing
 // can be drawn without it, so the caller should treat that as fatal.
 bool fonts_init(void);
+// Attaches the secondary script fallback faces (Japanese, Korean, Thai, Arabic)
+// deferred out of fonts_init() for Latin/Cyrillic UI languages; safe to call
+// repeatedly and a no-op once already attached.
+void fonts_attach_fallbacks(void);
 
 // Settings -> Appearance -> Text size, stored as [ui] text_size and read by
 // fonts_init().

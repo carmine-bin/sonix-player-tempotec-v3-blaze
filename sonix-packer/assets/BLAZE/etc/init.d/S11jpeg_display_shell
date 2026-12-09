@@ -1,0 +1,30 @@
+#!/bin/sh
+# Fast early boot logo & backlight turn-on for TempoTec V3 Blaze (drops the R1-only 100 ms sleep).
+
+jpeg_display()
+{
+	while [ ! -e "/dev/fb0" ]; do
+		sleep 0.01
+	done
+
+	theme=$(nanddump -q -s 0x20000 -l 7 /dev/mtd5 -a 2>/dev/null)
+	if [ "$theme" = "theme:1" ]; then
+		cmd_jpeg_display /etc/logo1.jpeg
+	elif [ "$theme" = "theme:2" ]; then
+		cmd_jpeg_display /etc/logo2.jpeg
+	else
+		cmd_jpeg_display /etc/logo.jpeg
+	fi
+	echo 60 > /sys/class/backlight/backlight_pwm0/brightness
+}
+
+case "$1" in
+	start)
+		jpeg_display </dev/null >/dev/null 2>&1 &
+		;;
+	*)
+		exit 1
+		;;
+esac
+
+exit 0

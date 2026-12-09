@@ -36,6 +36,7 @@ void axpcharge_set(bool limit_voltage, bool limit_current) {
 }
 void axpcharge_tick(void) {}
 bool axpcharge_holding(void) { return false; }
+bool axpcharge_cable_settled(void) { return true; }
 void axpcharge_block_charging(bool block) { (void)block; }
 bool axpcharge_reg_read(uint8_t reg, uint8_t *value) {
 	(void)reg;
@@ -59,6 +60,11 @@ bool axpcharge_reg_write(uint8_t reg, uint8_t value) {
 
 #define AXP_BUS "/dev/i2c-0"
 #define AXP_ADDR 0x34
+
+// REG00h bit 5, VBUS_GOOD: live PMIC hardware status (does not lag behind
+// axp2101_resume's 500 ms delayed work the way power_supply/usb/online can).
+#define AXP_REG_STATUS1 0x00
+#define AXP_STATUS1_VBUS_GOOD 0x20u
 
 // REG01h[2:0], charging status: 4 is "charge done".
 #define AXP_REG_STATUS 0x01
@@ -124,7 +130,9 @@ static bool voltage_seen;
 
 static long long now_ms(void) {
 	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
+	if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+	}
 	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
@@ -216,9 +224,10 @@ static bool set_field(uint8_t reg, uint8_t mask, uint8_t target) {
 //     (with none, a PC cannot enumerate the player and would look the same:
 //     the charge screen, before usb.c has bound one), and not while the player
 //     is itself the host. A host seen once stays a host until the cable goes.
-//   * a second writer in stock asks 1500 mA of charge current some seconds
-//     after the charge starts, past the AXP2101's 1 A maximum (REG62h code 21,
-//     reserved). 1000 here, never more.
+//   * a second writer in stock (0x490654, five seconds into a wall charge)
+//     asks for (1500, 0, 1500): 2000 mA in and 1500 mA charge current
+//     (REG62h code 21 / 0x15, supported by the Blaze's AXP2101 variant and
+//     matched by axp2101.ko's 2000 mA clamp). Used here for wall chargers.
 // ---------------------------------------------------------------------------
 
 #define USB_SUPPLY "/sys/class/power_supply/usb"
@@ -234,16 +243,13 @@ static bool set_field(uint8_t reg, uint8_t mask, uint8_t target) {
 #define CABLE_LOOK_MS 1000
 #define WALL_SETTLE_MS 6000
 
-// The way back from a wrong guess. Something taken for a wall charger that is
-// not one -- a PC asleep before the plug, a charge-only cable, a hub with no
-// upstream -- shows it in one of two ways once asked for 2000 mA: VBUS sags
-// and the PMIC's input regulation holds it up (REG01h bit 3, VINDPM, on at
-// three of the last five looks), or the port's own protection cuts VBUS
-// within seconds. Either way the cable goes back to 500 mA in for as long as
-// it stays, and a cable back within TRIP_REPLUG_MS of such a cut is not raised
-// again: the port would only trip once more, every few seconds.
-#define AXP_STATUS_VINDPM 0x08u
-#define VINDPM_LOOKS 3	   // of the last five
+// The way back from a wrong guess. If a PC port (e.g. asleep before the plug)
+// cannot sustain 2000 mA and its over-current protection cuts VBUS within
+// seconds of the raise, a cable back within TRIP_REPLUG_MS stays at 500 mA in
+// so the port does not trip repeatedly. Smaller wall chargers and resistive
+// cables that merely engage AXP2101's hardware VINDPM regulation without
+// dropping VBUS are left to the PMIC's own input regulation, as stock does,
+// rather than being demoted to 500 mA.
 #define TRIP_WITHIN_MS 3000 // VBUS gone this soon after the raise: a trip
 #define TRIP_REPLUG_MS 15000
 
@@ -258,7 +264,7 @@ static const char *const CABLE_NAMES[] = {"no cable", "a cable not yet told apar
 //          stock's for a wall charger, which the driver turns into 2000 mA.
 //   charge: what goes into constant_charge_current_max. 780 is the driver's
 //          own default (pdata .data+0x64; REG62h 13, 700 mA once the driver's
-//          thread applies it); 500 and 1000 are stock's.
+//          thread applies it); 500 (host) and 1500 (wall, 0x490654) are stock's.
 typedef struct {
 	int input;
 	int charge;
@@ -268,12 +274,12 @@ static const policy_t POLICY[] = {
 	[CABLE_NONE] = {500, 780},
 	[CABLE_UNKNOWN] = {500, 780},
 	[CABLE_HOST] = {500, 500},
-	[CABLE_WALL] = {0, 1000},
+	[CABLE_WALL] = {0, 1500},
 };
 
 // The bounds every write is checked against, whatever the table says: the
-// most stock ever asks for with a wall charger.
-#define CHARGE_MA_MAX 1000
+// most stock ever asks for with a wall charger (0x490654: 1500 mA).
+#define CHARGE_MA_MAX 1500
 #define CHARGE_MA_SWITCH 500 // the 500 mA switch
 
 static int policy_nodes = -1; // -1 not looked for yet, 0 missing, 1 there
@@ -281,11 +287,10 @@ static cable_t cable = CABLE_NONE;
 static long long next_look_ms;
 static long long quiet_since; // since when the line has looked like a wall charger, 0 = it has not
 static bool host_seen;		  // a host has talked on this cable: it stays a host until it is pulled
-static bool wall_refused;	  // this cable could not take 2000 mA: never a wall charger until it is pulled
+static bool wall_refused;	  // this port cut VBUS at 2000 mA: stay at 500 mA until it is pulled
 static bool vbus_seen;		  // VBUS at the last look
 static long long wall_since_ms; // when the cable was last taken for a wall charger
 static long long tripped_ms;	  // when VBUS went away soon after a raise, 0 = it has not
-static unsigned vindpm_looks;	  // the last five looks at a wall charger, a bit each
 static char udc_state[32];	  // as last read, for the log
 static policy_t written = {-1, -1};
 static uint8_t logged_input = 0xff, logged_current = 0xff;
@@ -386,8 +391,16 @@ static bool line_quiet(const char *state) {
 	return false;
 }
 
+static bool vbus_live(void) {
+	if (usb_vbus_present()) {
+		return true;
+	}
+	uint8_t st;
+	return axp_read(AXP_REG_STATUS1, &st) && (st & AXP_STATUS1_VBUS_GOOD) != 0;
+}
+
 static cable_t look_at_cable(long long now) {
-	if (!usb_vbus_present()) {
+	if (!vbus_live()) {
 		if (vbus_seen && cable == CABLE_WALL && now - wall_since_ms < TRIP_WITHIN_MS) {
 			tripped_ms = now;
 			printf("axpcharge: VBUS went away %lld ms after the raise to 2000 mA: the next cable within %d s "
@@ -406,7 +419,6 @@ static cable_t look_at_cable(long long now) {
 		vbus_seen = true;
 		wall_refused = tripped_ms && now - tripped_ms < TRIP_REPLUG_MS;
 		tripped_ms = 0;
-		vindpm_looks = 0;
 	}
 	if (!read_udc_state(udc_state, sizeof(udc_state))) {
 		snprintf(udc_state, sizeof(udc_state), "?");
@@ -420,6 +432,12 @@ static cable_t look_at_cable(long long now) {
 		quiet_since = 0;
 		return CABLE_HOST;
 	}
+	// Once a wall charger has been positively identified on this cable, keep it
+	// across gadget unbinds (e.g. chargescreen unbinding the temporary gadget
+	// right before entering mem suspend); VBUS removal above still clears it.
+	if (cable == CABLE_WALL) {
+		return CABLE_WALL;
+	}
 	if (udc_state[0] == '?') {
 		quiet_since = 0;
 		return CABLE_UNKNOWN;
@@ -432,19 +450,6 @@ static cable_t look_at_cable(long long now) {
 	}
 	if (wall_refused) {
 		return CABLE_UNKNOWN;
-	}
-	if (cable == CABLE_WALL) {
-		uint8_t status = 0;
-		bool sag = axp_read(AXP_REG_STATUS, &status) && (status & AXP_STATUS_VINDPM);
-		vindpm_looks = ((vindpm_looks << 1) | (sag ? 1u : 0u)) & 0x1fu;
-		if (__builtin_popcount(vindpm_looks) >= VINDPM_LOOKS) {
-			printf("axpcharge: VBUS sags at 2000 mA (VINDPM, REG01h=0x%02x): back to 500 mA for this cable\n",
-				   status);
-			wall_refused = true;
-			quiet_since = 0;
-			return CABLE_UNKNOWN;
-		}
-		return CABLE_WALL;
 	}
 	if (!quiet_since) {
 		quiet_since = now;
@@ -462,7 +467,6 @@ static bool look(long long now) {
 	printf("axpcharge: cable: %s (UDC '%s')\n", CABLE_NAMES[seen], udc_state);
 	if (seen == CABLE_WALL) {
 		wall_since_ms = now;
-		vindpm_looks = 0;
 	}
 	if (cable == CABLE_NONE) {
 		// A new plug: everything is written again, whatever the driver kept.
@@ -790,6 +794,9 @@ void axpcharge_block_charging(bool block) {
 }
 
 bool axpcharge_holding(void) { return holding; }
+bool axpcharge_cable_settled(void) {
+	return !axpcharge_cable_policy() || cable == CABLE_WALL || cable == CABLE_HOST;
+}
 
 bool axpcharge_reg_read(uint8_t reg, uint8_t *value) { return axp_read(reg, value); }
 bool axpcharge_reg_write(uint8_t reg, uint8_t value) { return axp_write(reg, value); }

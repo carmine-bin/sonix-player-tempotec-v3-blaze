@@ -251,8 +251,8 @@ static void run(int ms) {
 		if (model->cable_charge_policy) {
 			int limit = node(LIMIT), current = node(CURRENT);
 			assert(limit == 0 || limit == 500);
-			assert(current >= 0 && current <= 1000);
-			assert((regs[0x16] & 7) <= 5 && (regs[0x62] & 0x1f) <= 16);
+			assert(current >= 0 && current <= 1500);
+			assert((regs[0x16] & 7) <= 5 && (regs[0x62] & 0x1f) <= 21);
 		}
 	}
 }
@@ -316,18 +316,18 @@ int main(int argc, char **argv) {
 	run(4000);
 	expect(500, 780, 1, 13, "wall charger, first seconds: not told apart yet");
 	run(4000);
-	expect(0, 1000, 5, 16, "wall charger: 2000 mA in, 1000 mA charge (stock)");
+	expect(0, 1500, 5, 21, "wall charger: 2000 mA in, 1500 mA charge (stock)");
 
 	// The PMIC loses the input limit (a plug detection of its own, say): set again.
 	regs[0x16] = 0x01;
 	run(6000);
-	expect(0, 1000, 5, 16, "wall charger: REG16h found back at 500 mA, set again");
+	expect(0, 1500, 5, 21, "wall charger: REG16h found back at 500 mA, set again");
 
 	// Pulled: the defaults within a second, nothing written to the PMIC.
 	vbus = false;
-	regs[0x62] = 0x10;
+	regs[0x62] = 0x15;
 	run(1000);
-	expect(500, 780, 1, 16, "unplugged: the driver's defaults, REG62h left alone");
+	expect(500, 780, 1, 21, "unplugged: the driver's defaults, REG62h left alone");
 	regs[0x16] = 0x01;
 	regs[0x62] = 0x0d;
 
@@ -375,7 +375,7 @@ int main(int argc, char **argv) {
 	// two looks: a host at once.
 	vbus = true;
 	run(8000);
-	expect(0, 1000, 5, 16, "wall charger again");
+	expect(0, 1500, 5, 21, "wall charger again");
 	udc("configured");
 	run(1000);
 	expect(500, 500, 1, 11, "wall charger swapped for a PC between two looks: a host");
@@ -383,26 +383,17 @@ int main(int argc, char **argv) {
 	run(1000);
 	udc("not attached");
 
-	// A PC asleep before the plug looks like a wall charger (stock calls it
-	// one too); its port sags at 2000 mA: back to 500 for this cable.
-	udc("suspended");
+	// A smaller wall charger or resistive cable engages AXP2101's hardware
+	// VINDPM without dropping VBUS: do not demote it to 500 mA.
 	vbus = true;
 	run(8000);
-	expect(0, 1000, 5, 16, "PC asleep before the plug: taken for a wall charger");
+	expect(0, 1500, 5, 21, "wall charger before VINDPM: 2000 mA in, 1500 mA charge");
 	regs[0x01] |= 0x08; // VINDPM
-	run(2000);
-	expect(0, 1000, 5, 16, "VINDPM at two looks: still 2000");
-	run(1000);
-	expect(500, 780, 1, 13, "VINDPM at three looks: 500 mA in for this cable");
+	run(10000);
+	expect(0, 1500, 5, 21, "VINDPM active: kept at wall policy (hardware regulates input)");
 	regs[0x01] &= (uint8_t)~0x08;
-	run(20000);
-	expect(500, 780, 1, 13, "VINDPM gone: still 500 until the cable is pulled");
 	vbus = false;
 	run(1000);
-	udc("not attached");
-	vbus = true;
-	run(8000);
-	expect(0, 1000, 5, 16, "a new cable: a wall charger again");
 
 	// The port's protection cuts VBUS soon after the raise: the cable that
 	// comes back stays at 500 mA, and does not trip it again.
@@ -410,7 +401,7 @@ int main(int argc, char **argv) {
 	run(16000);
 	vbus = true;
 	run(8000);
-	expect(0, 1000, 5, 16, "replugged after 16 s: a wall charger");
+	expect(0, 1500, 5, 21, "replugged after 16 s: a wall charger");
 	run(500);
 	vbus = false; // cut within 3 s of the raise
 	run(3000);
@@ -421,7 +412,7 @@ int main(int argc, char **argv) {
 	run(20000);
 	vbus = true;
 	run(8000);
-	expect(0, 1000, 5, 16, "back 20 s later: a wall charger again");
+	expect(0, 1500, 5, 21, "back 20 s later: a wall charger again");
 	vbus = false; // 2 s after the raise again: let that cut age out
 	run(16000);
 	regs[0x62] = 0x0d;
@@ -433,7 +424,7 @@ int main(int argc, char **argv) {
 	expect(0, 500, 5, 11, "wall charger, 500 mA switch on: charge 500 mA");
 	axpcharge_set(false, false);
 	run(1000);
-	expect(0, 1000, 5, 16, "500 mA switch off again: 1000 mA");
+	expect(0, 1500, 5, 21, "500 mA switch off again: 1500 mA");
 
 	// DAC mode with charging off, on a host: a charge current of 0, kept
 	// through the driver's thread, and the indicator hidden.
@@ -504,7 +495,7 @@ int main(int argc, char **argv) {
 	expect(0, 0, 5, 0, "80 % cap: still 0 after a replug and the driver's thread");
 	put(UV, "4150000");
 	run(6000);
-	expect(0, 1000, 5, 16, "80 % cap below 4.23 V: REG64h capped, 1000 mA again");
+	expect(0, 1500, 5, 21, "80 % cap below 4.23 V: REG64h capped, 1500 mA again");
 	assert(regs[0x64] == 0x03);
 
 	// The Blaze never uses the driver's switch.

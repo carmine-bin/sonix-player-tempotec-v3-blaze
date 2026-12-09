@@ -68,6 +68,11 @@ bool chargescreen_mark(int mark) {
 #define CABLE_GONE_MS 6000	 // the cable not seen for this long: off
 #define CABLE_GRACE_MS 20000 // since the boot: the supplies are not trusted sooner
 #define SETTLE_US 60000		 // an unblank re-initialises the panel; power.c waits the same
+#define POWER_STATE_NODE "/sys/power/state"
+#define RTC_WAKEALARM_NODE "/sys/class/rtc/rtc0/wakealarm"
+#define MEM_WAKE_INTERVAL_S 120 // periodic RTC wake for cable-out & 80% cap checks
+#define WIFI_QUIET_SETTLE_MS 1500
+#define MEM_INSTANT_WAKE_MAX 3
 
 // The level written when the settings name none, and the dimmest taken from
 // them: the same floor as power.c's.
@@ -222,6 +227,36 @@ static long now_ms(void) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static long boottime_ms(void) {
+	struct timespec ts;
+	if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+	}
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static bool rtc_wakealarm_set(long after_s) {
+	FILE *f = fopen(RTC_WAKEALARM_NODE, "w");
+	if (!f) {
+		return false;
+	}
+	fputs("0", f);
+	if (fclose(f) != 0) {
+		return false;
+	}
+	if (after_s <= 0) {
+		return true;
+	}
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%lld", (long long)(time(NULL) + after_s));
+	f = fopen(RTC_WAKEALARM_NODE, "w");
+	if (!f) {
+		return false;
+	}
+	fputs(buf, f);
+	return fclose(f) == 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -753,6 +788,44 @@ static bool wanted(void) {
 	return by_cable;
 }
 
+static void wifi_quiet(bool off) {
+	// S43wifi_bcm_init_config brings wlan0 up during rcS to configure its MAC;
+	// stock's hiby_player runs wifi_down.sh before entering its powered-off
+	// charge screen. Power the radio down here and unblock rfkill on exit if
+	// the user boots into the player so wifi_on.sh can bring wlan0 back up.
+	int rc = system(off ? "ifconfig wlan0 down 2>/dev/null; rfkill block wifi 2>/dev/null"
+						: "rfkill unblock wifi 2>/dev/null");
+	(void)rc;
+}
+
+// Suspends the SoC to RAM while charging powered off, matching stock
+// hiby_player (0x490498 -> 0x4829e0). Without mem suspend the awake X1600 +
+// DDR burns ~200 mA and heats the linear AXP2101 charger into thermal
+// throttling at low battery. Power key wakes instantly; the RTC alarm wakes
+// every MEM_WAKE_INTERVAL_S seconds to check cable removal and the 80% cap.
+static bool charge_suspend_mem(long *slept_ms_out) {
+	*slept_ms_out = 0;
+	sync();
+	rtc_wakealarm_set(MEM_WAKE_INTERVAL_S);
+	long before = boottime_ms();
+	printf("charge: entering mem suspend\n");
+	fflush(NULL);
+	FILE *f = fopen(POWER_STATE_NODE, "w");
+	if (!f) {
+		rtc_wakealarm_set(0);
+		printf("charge: cannot open %s; staying awake\n", POWER_STATE_NODE);
+		return false;
+	}
+	fputs("mem", f);
+	int rc = fclose(f);
+	rtc_wakealarm_set(0);
+	long slept = boottime_ms() - before;
+	*slept_ms_out = slept;
+	printf("charge: woke from mem suspend after %ld ms (rc=%d)\n", slept, rc);
+	fflush(NULL);
+	return rc == 0;
+}
+
 void chargescreen_run_if_wanted(void) {
 	if (!wanted()) {
 		return;
@@ -764,6 +837,14 @@ void chargescreen_run_if_wanted(void) {
 	font_open();
 	brightness = configured_brightness();
 	led(CHARGE_LED_RED);
+	bool led_ready = access("/tmp/.audio_loading", F_OK) != 0;
+	bool wifi_silenced = false;
+	long wifi_silenced_at = 0;
+	if (access("/tmp/.wifi_loading", F_OK) != 0) {
+		wifi_quiet(true);
+		wifi_silenced = true;
+		wifi_silenced_at = now_ms();
+	}
 	// On models with cable charge policy (the Blaze), bind an empty gadget so
 	// axpcharge can tell a wall charger from a PC port while powered off.
 	bool bound_gadget = false;
@@ -781,6 +862,9 @@ void chargescreen_run_if_wanted(void) {
 	long shown_until = now_ms() + SHOWN_MS;
 	long held_since = 0;
 	long gone_since = 0;
+	bool mem_allowed = access(POWER_STATE_NODE, W_OK) == 0;
+	int mem_instant_wakes = 0;
+	long mem_next_try_ms = 0;
 
 	for (;;) {
 		int wait = POLL_MS;
@@ -789,12 +873,14 @@ void chargescreen_run_if_wanted(void) {
 			wait = left < 0 ? 0 : (left < POLL_MS ? (int)left : POLL_MS);
 		}
 		struct pollfd pfd = {.fd = keys, .events = POLLIN};
+		bool got_key = false;
 		if (keys >= 0 && poll(&pfd, 1, wait) > 0) {
 			struct input_event ev;
 			while (read(keys, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
 				if (ev.type != EV_KEY || ev.code != KEY_POWER) {
 					continue;
 				}
+				got_key = true;
 				if (ev.value == 1) {
 					held_since = now_ms();
 				} else if (ev.value == 0 && held_since) {
@@ -826,9 +912,22 @@ void chargescreen_run_if_wanted(void) {
 			if (bound_gadget) {
 				usb_charge_gadget_unbind();
 			}
+			wifi_quiet(false);
 			fb_close();
 			font_close();
 			return;
+		}
+
+		// Fast-boot init loads LEDs and cywdhd.ko asynchronously; apply the
+		// charging LED and rfkill Wi-Fi once those background jobs finish.
+		if (!led_ready && access("/tmp/.audio_loading", F_OK) != 0) {
+			led(CHARGE_LED_RED);
+			led_ready = true;
+		}
+		if (!wifi_silenced && access("/tmp/.wifi_loading", F_OK) != 0) {
+			wifi_quiet(true);
+			wifi_silenced = true;
+			wifi_silenced_at = now;
 		}
 
 		axpcharge_tick();
@@ -842,8 +941,9 @@ void chargescreen_run_if_wanted(void) {
 		}
 
 		// Out for a while, not for one read: the supply can blink. The grace is
-		// counted from the boot (CLOCK_MONOTONIC), not from here.
-		if (cable_in() || now < CABLE_GRACE_MS) {
+		// counted from the boot (CLOCK_BOOTTIME, which includes mem suspend).
+		bool plugged = cable_in();
+		if (plugged || boottime_ms() < CABLE_GRACE_MS) {
 			gone_since = 0;
 		} else if (!gone_since) {
 			gone_since = now;
@@ -861,6 +961,43 @@ void chargescreen_run_if_wanted(void) {
 			(void)rc;
 			sleep(8);
 			reboot(RB_POWER_OFF);
+		}
+
+		// Enter deep mem suspend once the screen is dark, cable classification
+		// has settled (2000/1500 mA applied on wall charger), and Wi-Fi has
+		// been quieted. Unbind the temporary gadget before sleeping so the OTG
+		// controller suspends cleanly; axpcharge keeps CABLE_WALL sticky while
+		// VBUS remains present.
+		if (mem_allowed && !screen_on && !held_since && !got_key && plugged && led_ready && wifi_silenced &&
+			now - wifi_silenced_at >= WIFI_QUIET_SETTLE_MS && now >= mem_next_try_ms && axpcharge_cable_settled()) {
+			if (bound_gadget) {
+				usb_charge_gadget_unbind();
+				bound_gadget = false;
+			}
+			long slept_ms = 0;
+			bool ok = charge_suspend_mem(&slept_ms);
+			axpcharge_tick();
+			if (!ok) {
+				mem_allowed = false;
+			} else if (slept_ms < 1000) {
+				// Quick wake could be a power-key tap or cable unplug; only
+				// count it against suspend if neither happened.
+				struct pollfd kp = {.fd = keys, .events = POLLIN};
+				bool key_waiting = keys >= 0 && poll(&kp, 1, 0) > 0;
+				if (!key_waiting && cable_in()) {
+					mem_instant_wakes++;
+					if (mem_instant_wakes >= MEM_INSTANT_WAKE_MAX) {
+						printf("charge: mem suspend woke immediately %d times; staying awake\n", mem_instant_wakes);
+						mem_allowed = false;
+					} else {
+						mem_next_try_ms = now_ms() + 5000;
+					}
+				} else {
+					mem_instant_wakes = 0;
+				}
+			} else {
+				mem_instant_wakes = 0;
+			}
 		}
 	}
 }

@@ -62,6 +62,12 @@ void axpcharge_block_charging(bool block);
 // more goes into the battery. As of the last tick.
 bool axpcharge_holding(void);
 
+// True on models with cable charge policy (the Blaze) once the attached cable
+// has been classified as either a wall charger or a USB host (or immediately
+// on models without cable policy). Used by chargescreen before entering mem
+// suspend so the PMIC keeps the wall-charger current across sleep.
+bool axpcharge_cable_settled(void);
+
 // One register of the PMIC, read or written over the same bus. Both players
 // have the AXP2101, whichever of them charges. False when it does not answer,
 // and always on the host.

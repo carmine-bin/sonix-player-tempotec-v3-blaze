@@ -7,6 +7,8 @@ TARGET_BIN = sonix_player
 LAUNCH_BIN = sonix_launch
 # Built from dmrd/, see "dmrd" below.
 DMRD_BIN = dmrd
+# Built from btattach/, see "sonix_btattach" below.
+BTATTACH_BIN = sonix_btattach
 
 # The unstripped copy of the target binary, kept beside the stripped one.
 #
@@ -356,7 +358,7 @@ build_host/lvgl/%.o: $(LVGL_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(HOST_CFLAGS) -c $< -o $@
 
-target: $(TARGET_BIN) $(LAUNCH_BIN) $(DMRD_BIN) compile_commands.json
+target: $(TARGET_BIN) $(LAUNCH_BIN) $(DMRD_BIN) $(BTATTACH_BIN) compile_commands.json
 
 $(TARGET_BIN): $(TARGET_OBJS) $(PANEL_WIDTH_STAMP)
 	$(TARGET_LD) -o $@ $(TARGET_OBJS) $(TARGET_LDFLAGS)
@@ -400,6 +402,22 @@ $(DMRD_BIN): renderer/dmrd.c $(CROSS_CC)
 	@$(MAKE) --no-print-directory check-abi-bin ABI_BIN=$@
 	@if [ -x "$(CROSS_STRIP)" ]; then $(CROSS_STRIP) $@; fi
 	@echo "dmrd: $$(wc -c < $@) bytes"
+
+# ---------------------------------------------------------------------------
+# sonix_btattach
+#
+# Loads the Bluetooth chip's firmware and attaches hci0, in place of the stock
+# brcm_patchram_plus and without its four-second wait (btattach/sonix_btattach.c).
+# The player starts it when it is there and falls back to patchram when it is
+# not, or when it fails. Same glibc ABI rule as dmrd; the packer takes it from
+# next to itself.
+# ---------------------------------------------------------------------------
+
+$(BTATTACH_BIN): btattach/sonix_btattach.c $(CROSS_CC)
+	$(CROSS_CC) $(DMRD_CFLAGS) -o $@ $< -Wl,--gc-sections
+	@$(MAKE) --no-print-directory check-abi-bin ABI_BIN=$@
+	@if [ -x "$(CROSS_STRIP)" ]; then $(CROSS_STRIP) $@; fi
+	@echo "sonix_btattach: $$(wc -c < $@) bytes"
 
 # ---------------------------------------------------------------------------
 # Splitting the link output in two
@@ -550,7 +568,7 @@ compile_commands.json:
 	@python3 generate_compile_commands.py
 
 clean:
-	rm -rf build_host build_target build_gen $(TEST_DIR) $(HOST_BIN) $(TARGET_BIN) $(TARGET_DEBUG_BIN) $(LAUNCH_BIN) $(DMRD_BIN) compile_commands.json compile_flags.txt
+	rm -rf build_host build_target build_gen $(TEST_DIR) $(HOST_BIN) $(TARGET_BIN) $(TARGET_DEBUG_BIN) $(LAUNCH_BIN) $(DMRD_BIN) $(BTATTACH_BIN) compile_commands.json compile_flags.txt
 
 # The bundled libraries and their extracted sources. The downloaded tarballs stay.
 .PHONY: libs-clean

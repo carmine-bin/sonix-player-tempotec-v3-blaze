@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include <strings.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -40,7 +42,20 @@
 // bt_init/bt_resume/bt_suspend scripts are not used: everything they do is done
 // here and in btstack.c, over D-Bus and over the HCI ioctls.
 #define BT_TRANSPORT_BIN "/usr/bin/brcm_patchram_plus"
+#define BT_TRANSPORT_NAME "brcm_patchram_plus"
 #define BT_TRANSPORT_TTY "/dev/ttyS0"
+
+// The loader built with this player (btattach/sonix_btattach.c): patchram's
+// sequence and bytes, without the four seconds patchram spends waiting on an
+// HCI reset the chip never received. Tried first when the image carries it;
+// patchram stays as the fallback, so an image without it, or a chip it cannot
+// bring up, is no worse off than before.
+#define BT_ATTACH_BIN "/usr/bin/sonix_btattach"
+#define BT_ATTACH_NAME "sonix_btattach"
+
+// The firmware that brought hci0 up last time, written down for the bring-ups
+// that come before the chipvendor node does (see firmware_name()).
+#define BT_FIRMWARE_MEMO "/usr/data/bt_firmware.txt"
 #define BT_FIRMWARE_DIR "/lib/firmware/bt_bcm"
 #define BT_FIRMWARE_AW "BCM4343A1_001.002.009.0122.0538.hcd" // chipvendor 0x81
 #define BT_FIRMWARE_AP "BCM4343A1_001.002.009.1010.1030.hcd" // anything else
@@ -97,6 +112,8 @@
 // deadlines, not delays, and a healthy device passes them in a fraction of the
 // time.
 #define WAIT_TRANSPORT_MS 12000	 // the chip's firmware over a 3 Mbaud UART
+#define WAIT_ATTACH_MS 6000		 // the same with sonix_btattach, which takes 0.4 s
+#define WAIT_CHIPVENDOR_MS 6000	 // for the Wi-Fi driver to say which module this is
 #define WAIT_BLUETOOTHD_MS 8000	 // to claim org.bluez and find the controller
 #define WAIT_BLUEALSA_MS 6000	 // to claim org.bluealsa
 #define WAIT_STOCK_BRINGUP_MS 20000 // if the firmware's own is still in flight
@@ -437,6 +454,15 @@ static bool stop_process(const char *name) {
 // reach it, and it is the only place anybody ever reads them from on this
 // device. bluetoothd prints nothing there: it writes to syslog, which only the
 // Bluetooth log (btlog.h) listens to.
+//
+// The daemon gets the ordinary scheduling class back. A fork copies the policy
+// of the thread that forked, and this one runs at SCHED_IDLE (utils.h): left
+// alone, the firmware loader, bluetoothd and bluealsa would all inherit it and
+// run only when nothing else wants the core -- so a bring-up started while the
+// page animates waits for the animation, and bluetoothd answers late whenever
+// the interface is busy. The firmware's scripts start them at the normal
+// priority, and that is what they get here. bluealsa's encoder threads go on
+// to SCHED_FIFO by themselves (--io-rt-priority).
 static bool spawn_daemon(const char *path, char *const argv[]) {
 	pid_t pid = fork();
 	if (pid < 0) {
@@ -444,6 +470,9 @@ static bool spawn_daemon(const char *path, char *const argv[]) {
 		return false;
 	}
 	if (pid == 0) {
+		struct sched_param normal = {.sched_priority = 0};
+		sched_setscheduler(0, SCHED_OTHER, &normal);
+		setpriority(PRIO_PROCESS, 0, 0);
 		if (fork() != 0) {
 			_exit(0); // the middle process leaves at once; init adopts the daemon
 		}
@@ -649,7 +678,7 @@ static void ensure_dbus(void) {
 // The delivered firmware disables that script, but a device flashed with the
 // stock init, or one where the file was restored, must not be broken by it.
 static void wait_out_stock_bringup(void) {
-	if (!process_running("brcm_patchram_plus") && !process_running("bt_init")) {
+	if (!process_running(BT_TRANSPORT_NAME) && !process_running("bt_init")) {
 		return;
 	}
 	fprintf(stderr, "bluetooth: the stock bring-up is running; waiting for it instead of doubling it\n");
@@ -661,15 +690,100 @@ static void wait_out_stock_bringup(void) {
 	}
 }
 
-static void firmware_name(char *out, size_t size) {
+// The firmware for the module, by what its chipvendor node says. 0x81 is the
+// AW-NB372SM; anything else takes the AP6212 blob -- the same choice the
+// firmware's script makes. False when there is no node to ask.
+static bool firmware_from_vendor(char *out, size_t size) {
 	char vendor[32];
-	// 0x81 is the AW-NB372SM; anything else, and a card with no chipvendor node
-	// at all, takes the AP6212 blob -- which is the same choice the firmware's
-	// script makes.
-	if (slurp(BT_CHIPVENDOR, vendor, sizeof(vendor)) && strncmp(vendor, "0x81", 4) != 0) {
-		snprintf(out, size, BT_FIRMWARE_DIR "/" BT_FIRMWARE_AP);
-	} else {
-		snprintf(out, size, BT_FIRMWARE_DIR "/" BT_FIRMWARE_AW);
+	if (!slurp(BT_CHIPVENDOR, vendor, sizeof(vendor))) {
+		return false;
+	}
+	snprintf(out, size, BT_FIRMWARE_DIR "/%s", strncmp(vendor, "0x81", 4) != 0 ? BT_FIRMWARE_AP : BT_FIRMWARE_AW);
+	return true;
+}
+
+// Whether the Wi-Fi driver has loaded and finished starting. Once it has, the
+// SDIO card it brings up -- and the chipvendor node with it -- is there, or is
+// not coming.
+static bool wifi_driver_live(void) {
+	static const char *const STATES[] = {"/sys/module/cywdhd/initstate", "/sys/module/bcmdhd/initstate"};
+	for (size_t i = 0; i < sizeof(STATES) / sizeof(STATES[0]); i++) {
+		char state[16];
+		if (slurp(STATES[i], state, sizeof(state)) && strncmp(state, "live", 4) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The firmware to load, true when the chip itself said which.
+//
+// The node that says it belongs to the Wi-Fi side of the module, and only
+// exists once the Wi-Fi driver has brought the SDIO card up, about 4.5 s into a
+// boot. The firmware's script runs late enough never to see that; this player
+// does not. A bring-up at boot used to find no node, take the AW-NB372SM's blob
+// on a module that is an AP6212, and wait twelve seconds for a controller that
+// never came -- on every boot with Bluetooth left on.
+//
+// So the node when it is there. Before it is, the firmware that worked the last
+// time, written down in BT_FIRMWARE_MEMO; the module is soldered on and does not
+// change. With neither, the node is waited for while the Wi-Fi driver is still
+// on its way, and only then does the old default apply.
+static bool firmware_name(char *out, size_t size) {
+	if (firmware_from_vendor(out, size)) {
+		return true;
+	}
+
+	char memo[192];
+	if (slurp(BT_FIRMWARE_MEMO, memo, sizeof(memo))) {
+		memo[strcspn(memo, "\r\n")] = '\0';
+		if (memo[0] == '/' && access(memo, R_OK) == 0) {
+			snprintf(out, size, "%s", memo);
+			fprintf(stderr, "bluetooth: no chipvendor yet; the firmware that worked last time\n");
+			return false;
+		}
+	}
+
+	uint32_t began = now_ms();
+	while (now_ms() - began < WAIT_CHIPVENDOR_MS && !wifi_driver_live()) {
+		sleep_ms(100);
+		if (firmware_from_vendor(out, size)) {
+			fprintf(stderr, "bluetooth: chipvendor there after %u ms\n", now_ms() - began);
+			return true;
+		}
+	}
+	if (firmware_from_vendor(out, size)) {
+		return true;
+	}
+	fprintf(stderr, "bluetooth: no chipvendor node; trying the AW-NB372SM firmware\n");
+	snprintf(out, size, BT_FIRMWARE_DIR "/" BT_FIRMWARE_AW);
+	return false;
+}
+
+// The other of the two BCM4343A1 blobs.
+static void other_firmware(const char *firmware, char *out, size_t size) {
+	bool aw = strstr(firmware, BT_FIRMWARE_AW) != NULL;
+	snprintf(out, size, BT_FIRMWARE_DIR "/%s", aw ? BT_FIRMWARE_AP : BT_FIRMWARE_AW);
+}
+
+static void remember_firmware(const char *firmware) {
+	char memo[192];
+	if (slurp(BT_FIRMWARE_MEMO, memo, sizeof(memo))) {
+		memo[strcspn(memo, "\r\n")] = '\0';
+		if (strcmp(memo, firmware) == 0) {
+			return;
+		}
+	}
+	int fd = open(BT_FIRMWARE_MEMO, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		return;
+	}
+	char line[200];
+	int len = snprintf(line, sizeof(line), "%s\n", firmware);
+	bool written = len > 0 && write(fd, line, (size_t)len) == len;
+	close(fd);
+	if (!written) {
+		unlink(BT_FIRMWARE_MEMO); // half a name is worse than none
 	}
 }
 
@@ -800,6 +914,62 @@ static bool device_address(char *out, size_t size) {
 	return true;
 }
 
+// The radio off and on again. A loader that gave up can leave the chip halfway
+// through a download and listening at 3 Mbaud, and the next one starts by
+// asking it for a reset at 115200.
+static void power_cycle_radio(void) {
+	write_file(BT_RFKILL, "0");
+	sleep_ms(500);
+	write_file(BT_RFKILL, "1");
+}
+
+// Starts one loader and waits for hci0. A loader that gives up says why in the
+// log and exits, and that is looked for every half second, so a failure does
+// not sit out the whole deadline. Whatever is still there at the end is
+// stopped: two loaders on one UART is not a state anything recovers from.
+static bool attach(const char *bin, const char *name, const char *firmware, const char *address, int timeout_ms) {
+	char *argv[] = {
+		(char *)name,
+		(char *)"--enable_hci",
+		(char *)"--baudrate",
+		(char *)"3000000",
+		(char *)"--no2bytes",
+		(char *)"--patchram",
+		(char *)firmware,
+		(char *)BT_TRANSPORT_TTY,
+		(char *)"--tosleep=50000",
+		(char *)"--use_baudrate_for_download",
+		(char *)"--enable_lpm",
+		(char *)"--bd_addr",
+		(char *)address,
+		NULL,
+	};
+	fprintf(stderr, "bluetooth: loading %s over %s with %s\n", firmware, BT_TRANSPORT_TTY, name);
+	if (!spawn_daemon(bin, argv)) {
+		return false;
+	}
+
+	uint32_t began = now_ms();
+	for (int polls = 1; now_ms() - began < (uint32_t)timeout_ms; polls++) {
+		if (hci_up()) {
+			fprintf(stderr, "bluetooth: hci0 up after %u ms\n", now_ms() - began);
+			return true;
+		}
+		// Not on every poll: the check reads the whole of /proc.
+		if (polls % 25 == 0 && !process_running(name)) {
+			break;
+		}
+		sleep_ms(20);
+	}
+	if (hci_up()) {
+		fprintf(stderr, "bluetooth: hci0 up after %u ms\n", now_ms() - began);
+		return true;
+	}
+	fprintf(stderr, "bluetooth: %s did not bring hci0 up in %u ms\n", name, now_ms() - began);
+	stop_process(name);
+	return false;
+}
+
 static bool ensure_transport(void) {
 	if (hci_up()) {
 		return true;
@@ -810,46 +980,50 @@ static bool ensure_transport(void) {
 	if (hci_up()) {
 		return true;
 	}
+	// A loader of this player's still running without hci0 is a stuck one:
+	// stopped, not waited for. (patchram is the firmware's, and waited for.)
+	stop_process(BT_ATTACH_NAME);
 
 	char address[64];
 	if (!device_address(address, sizeof(address))) {
 		fprintf(stderr, "bluetooth: no address for this device; the firmware cannot be loaded\n");
+		write_file(BT_RFKILL, "0");
 		return false;
 	}
 
 	char firmware[192];
-	firmware_name(firmware, sizeof(firmware));
+	bool sure = firmware_name(firmware, sizeof(firmware));
 
-	char *argv[] = {
-		(char *)"brcm_patchram_plus",
-		(char *)"--enable_hci",
-		(char *)"--baudrate",
-		(char *)"3000000",
-		(char *)"--no2bytes",
-		(char *)"--patchram",
-		firmware,
-		(char *)BT_TRANSPORT_TTY,
-		(char *)"--tosleep=50000",
-		(char *)"--use_baudrate_for_download",
-		(char *)"--enable_lpm",
-		(char *)"--bd_addr",
-		address,
-		NULL,
-	};
-	fprintf(stderr, "bluetooth: loading %s over %s\n", firmware, BT_TRANSPORT_TTY);
-	if (!spawn_daemon(BT_TRANSPORT_BIN, argv)) {
-		return false;
-	}
-
-	uint32_t began = now_ms();
-	for (int waited = 0; waited < WAIT_TRANSPORT_MS; waited += 100) {
-		if (hci_up()) {
-			fprintf(stderr, "bluetooth: hci0 up after %u ms\n", now_ms() - began);
+	if (access(BT_ATTACH_BIN, X_OK) == 0) {
+		if (attach(BT_ATTACH_BIN, BT_ATTACH_NAME, firmware, address, WAIT_ATTACH_MS)) {
+			remember_firmware(firmware);
 			return true;
 		}
-		sleep_ms(100);
+		// Not knowing which module this is, the other blob is a likelier cause
+		// than the loader, and costs half a second to try.
+		if (!sure) {
+			char other[192];
+			other_firmware(firmware, other, sizeof(other));
+			power_cycle_radio();
+			if (attach(BT_ATTACH_BIN, BT_ATTACH_NAME, other, address, WAIT_ATTACH_MS)) {
+				remember_firmware(other);
+				return true;
+			}
+		}
+		power_cycle_radio();
 	}
-	fprintf(stderr, "bluetooth: hci0 did not arrive in %d ms\n", WAIT_TRANSPORT_MS);
+
+	if (attach(BT_TRANSPORT_BIN, BT_TRANSPORT_NAME, firmware, address, WAIT_TRANSPORT_MS)) {
+		remember_firmware(firmware);
+		return true;
+	}
+
+	// Nothing came up. The radio goes off again rather than stay powered behind
+	// a switch that now says off, and the memo goes, so the next try asks the
+	// chip again instead of repeating this one.
+	unlink(BT_FIRMWARE_MEMO);
+	write_file(BT_RFKILL, "0");
+	fprintf(stderr, "bluetooth: no controller came up; the radio is off again\n");
 	return false;
 }
 
@@ -2263,19 +2437,49 @@ static void reconnect_last(void) {
 
 static void on_bus_change(void);
 
-// The whole sequence, in order, with a wait on each step rather than a sleep.
-static bool bring_stack_up(void) {
-	uint32_t began = now_ms();
+// What each step of a bring-up took, said in one line at the end of it: the
+// breakdown is what tells a slow chip from a slow daemon on a device in hand.
+typedef struct {
+	uint32_t began, mark;
+	char text[192];
+	size_t used;
+} stage_clock_t;
 
+static void stage(stage_clock_t *c, const char *name) {
+	uint32_t now = now_ms();
+	int n = snprintf(c->text + c->used, sizeof(c->text) - c->used, "%s%s %u", c->used ? ", " : "", name, now - c->mark);
+	if (n > 0 && (size_t)n < sizeof(c->text) - c->used) {
+		c->used += (size_t)n;
+	}
+	c->mark = now;
+}
+
+static bool bring_stack_up_steps(stage_clock_t *clock);
+
+static bool bring_stack_up(void) {
+	stage_clock_t clock = {.began = now_ms()};
+	clock.mark = clock.began;
+	bool up = bring_stack_up_steps(&clock);
+	fprintf(stderr, "bluetooth: %s in %u ms (ms: %s)\n", up ? "stack up" : "bring-up FAILED", now_ms() - clock.began,
+			clock.used ? clock.text : "-");
+	return up;
+}
+
+// The whole sequence, in order, with a wait on each step rather than a sleep.
+static bool bring_stack_up_steps(stage_clock_t *clock) {
 	ensure_dbus();
+	stage(clock, "dbus");
 
 	// Before bluetoothd, not after: it opens the node when a pair of headphones
 	// connects, and a node that appears later is a node the connection missed.
 	ensure_uinput();
+	stage(clock, "uinput");
 
 	if (!ensure_transport()) {
+		stage(clock, "transport");
 		return false;
 	}
+	stage(clock, "transport");
 
 	// The bus connection has to exist before bluetoothd is waited for: the wait
 	// is a question asked on it.
@@ -2284,11 +2488,15 @@ static bool bring_stack_up(void) {
 		return false;
 	}
 	btstack_set_change_cb(on_bus_change);
+	stage(clock, "bus");
 
 	if (!ensure_bluetoothd()) {
+		stage(clock, "bluetoothd");
 		return false;
 	}
+	stage(clock, "bluetoothd");
 	btstack_register_agent();
+	stage(clock, "agent");
 
 	if (ensure_bluealsa()) {
 		// The PCM objects that already existed were never announced to a
@@ -2305,6 +2513,7 @@ static bool bring_stack_up(void) {
 		fprintf(stderr, "bluetooth: NO AUDIO -- bluealsa is not on the bus, so no A2DP endpoint is "
 						"registered and every headset connection will be refused\n");
 	}
+	stage(clock, "bluealsa");
 
 	btstack_set_powered(true);
 	// Pairable always; visible only while the Bluetooth list page is open, which
@@ -2330,9 +2539,15 @@ static bool bring_stack_up(void) {
 	snprintf(alias, sizeof(alias), "%s", g_local_name);
 	pthread_mutex_unlock(&lock);
 	btstack_set_alias(alias);
-
-	fprintf(stderr, "bluetooth: stack up in %u ms\n", now_ms() - began);
+	stage(clock, "adapter");
 	return true;
+}
+
+// Whichever loader holds the line -- both, should a fallback have left one.
+static bool stop_loaders(void) {
+	bool ours = stop_process(BT_ATTACH_NAME);
+	bool stock = stop_process(BT_TRANSPORT_NAME);
+	return ours && stock;
 }
 
 // And down, in the order the stack is actually layered: the audio first, then
@@ -2410,18 +2625,18 @@ static void bring_stack_down(bool deliberate) {
 	// half in front of every wake with headphones connected.
 	if (deliberate) {
 		hci_down();
-		if (stop_process("brcm_patchram_plus")) {
+		if (stop_loaders()) {
 			write_file(BT_RFKILL, "0");
 			fprintf(stderr, "bluetooth: radio off and the UART released\n");
 		} else {
-			fprintf(stderr, "bluetooth: brcm_patchram_plus is still running\n");
+			fprintf(stderr, "bluetooth: the firmware loader is still running\n");
 		}
 	}
 }
 
 void bluetooth_power_down_stack(void) {
-	if (!process_running("bluetoothd") && !process_running("bluealsa") &&
-		!process_running("brcm_patchram_plus")) {
+	if (!process_running("bluetoothd") && !process_running("bluealsa") && !process_running(BT_TRANSPORT_NAME) &&
+		!process_running(BT_ATTACH_NAME)) {
 		return; // nothing was started: nothing to put down
 	}
 	long freed = process_rss_kb("bluealsa") + process_rss_kb("bluetoothd") + process_rss_kb("bt-agent");
@@ -2432,7 +2647,7 @@ void bluetooth_power_down_stack(void) {
 	stop_process("bluetoothd");
 	stop_process("bt-agent");
 	hci_down();
-	if (stop_process("brcm_patchram_plus")) {
+	if (stop_loaders()) {
 		write_file(BT_RFKILL, "0");
 	}
 	fprintf(stderr, "bluetooth: the boot-time stack is down, about %ld KB back\n", freed);

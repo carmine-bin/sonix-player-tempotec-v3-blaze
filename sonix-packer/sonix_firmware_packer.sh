@@ -11,6 +11,8 @@
 #   sonix_player               the binary to install, the same one for both
 #   sonix_launch               waits for the player and reboots when it exits
 #                              (optional: without it the launcher's shell does)
+#   sonix_btattach             loads the Bluetooth firmware 4 s faster than
+#                              brcm_patchram_plus (optional: without it, patchram)
 #   kernel/xImage-R3PII        a kernel to install instead of the stock one
 #   kernel/xImage-R1           (optional, per model: without it the stock
 #                              kernel stays, untouched)
@@ -64,6 +66,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
 LAUNCH_BIN="$SCRIPT_DIR/sonix_launch"
 DMRD_BIN="$SCRIPT_DIR/dmrd"
+BTATTACH_BIN="$SCRIPT_DIR/sonix_btattach"
 
 # Kernels to install, one per model folder name: kernel/xImage-R3PII and so on.
 # Not under assets/, which is copied into the rootfs.
@@ -361,6 +364,15 @@ if [ -f "$DMRD_BIN" ]; then
 		die "dmrd is not a 32-bit little-endian MIPS executable.
 	  Build it with \`make target\` (or \`make dmrd\`) in sonix-player."
 	say "    dmrd:    dmrd, $(get_size "$DMRD_BIN") bytes"
+fi
+if [ -f "$BTATTACH_BIN" ]; then
+	ELF_HEAD="$(od -An -tx1 -N20 "$BTATTACH_BIN" | tr -d ' \n')"
+	[ "${ELF_HEAD:0:12}" = "7f454c460101" ] && [ "${ELF_HEAD:32:8}" = "02000800" ] ||
+		die "sonix_btattach is not a 32-bit little-endian MIPS executable.
+	  Build it with \`make target\` (or \`make sonix_btattach\`) in sonix-player."
+	say "    btattach: sonix_btattach, $(get_size "$BTATTACH_BIN") bytes"
+else
+	warn "sonix_btattach is not next to this script: Bluetooth loads its firmware with patchram, 4 s slower."
 fi
 say ""
 
@@ -681,6 +693,17 @@ build_one() {
 		cp -f "$DMRD_BIN" "$SQUASH_DIR/usr/bin/dmrd"
 		chmod 755 "$SQUASH_DIR/usr/bin/dmrd"
 		say "    usr/bin/dmrd installed (755)"
+		say ""
+	fi
+
+	# ==========================================================================
+	# 5e. sonix_btattach (the Bluetooth firmware loader the player tries first)
+	# ==========================================================================
+	if [ -f "$BTATTACH_BIN" ]; then
+		step "[$MODEL_NAME] installing sonix_btattach"
+		cp -f "$BTATTACH_BIN" "$SQUASH_DIR/usr/bin/sonix_btattach"
+		chmod 755 "$SQUASH_DIR/usr/bin/sonix_btattach"
+		say "    usr/bin/sonix_btattach installed (755)"
 		say ""
 	fi
 

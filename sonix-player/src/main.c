@@ -40,6 +40,7 @@
 #include "src/system/bluetooth/btlog.h"
 #include "src/system/bluetooth/btplayer.h"
 #include "src/system/device/clock.h"
+#include "src/system/device/axpcharge.h"
 #include "src/system/device/chargescreen.h"
 #include "src/system/device/factoryreset.h"
 #include "src/system/core/config.h"
@@ -48,6 +49,7 @@
 #include "src/system/device/led.h"
 #include "src/system/audio/eq.h"
 #include "src/system/audio/headset.h"
+#include "src/system/input/evdevinfo.h"
 #include "src/system/input/keymap.h"
 #include "src/system/streaming/qobuz.h"
 #include "src/system/streaming/tidal.h"
@@ -2331,33 +2333,22 @@ void display_set_rotated(bool rotated) {
 // probing; false when none does.
 #define TOUCH_PROBE_WAIT_MS 2000
 
-static bool input_bit(const unsigned long *bits, int bit) {
-	return (bits[bit / (8 * (int)sizeof(long))] >> (bit % (8 * (int)sizeof(long)))) & 1UL;
-}
-
 static bool find_touch_node(char *out, size_t out_size) {
 	for (int waited = 0; waited <= TOUCH_PROBE_WAIT_MS; waited += 100) {
 		int fallback = -1;
 		for (int n = 0; n < 16; n++) {
 			char node[32];
 			snprintf(node, sizeof(node), "/dev/input/event%d", n);
-			int fd = open(node, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-			if (fd < 0) {
+			evdev_info_t info;
+			if (!evdev_info(node, &info)) {
 				continue;
 			}
-			unsigned long types[(EV_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
-			unsigned long props[(INPUT_PROP_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
-			char name[64] = {0};
-			bool abs = ioctl(fd, EVIOCGBIT(0, sizeof(types)), types) >= 0 && input_bit(types, EV_ABS);
-			bool direct = ioctl(fd, EVIOCGPROP(sizeof(props)), props) >= 0 && input_bit(props, INPUT_PROP_DIRECT);
-			ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
-			close(fd);
-			if (!abs || strncmp(name, "earpods_", 8) == 0) {
+			if (!info.abs || strncmp(info.name, "earpods_", 8) == 0) {
 				continue;
 			}
-			if (direct) {
+			if (info.direct) {
 				snprintf(out, out_size, "%s", node);
-				printf("input: %s is the touch panel (%s)\n", node, name);
+				printf("input: %s is the touch panel (%s)\n", node, info.name);
 				return true;
 			}
 			if (fallback < 0) {
@@ -2481,6 +2472,41 @@ static void limit_realtime_share(void) {
 }
 #endif
 
+// The music index, opened on a worker. library_open() is card I/O for the most
+// part -- the schema steps, the two backfills, the mount serial it writes:
+// 88 ms on the Blaze, 26 of them on the CPU -- and nothing main() does between
+// library_open_start() and library_open_join() reads it: the thumbnail cache,
+// the audiobook and radio stores and the stream caches each keep a file of
+// their own. Opened here, it overlaps with those instead of coming before them.
+// Joined before the first use (the stream rows it forgets) and long before the
+// interface is built, so everything after the join sees what it always saw.
+static struct {
+	pthread_t thread;
+	bool running;
+	char path[600];
+} library_opener;
+
+static void *library_open_thread(void *arg) {
+	(void)arg;
+	library_open(library_opener.path);
+	return NULL;
+}
+
+static void library_open_start(const char *db_path) {
+	snprintf(library_opener.path, sizeof(library_opener.path), "%s", db_path);
+	library_opener.running = pthread_create(&library_opener.thread, NULL, library_open_thread, NULL) == 0;
+	if (!library_opener.running) {
+		library_open(library_opener.path);
+	}
+}
+
+static void library_open_join(void) {
+	if (library_opener.running) {
+		pthread_join(library_opener.thread, NULL);
+		library_opener.running = false;
+	}
+}
+
 // See the call in main().
 static void *tls_warm_thread(void *arg) {
 	(void)arg;
@@ -2597,6 +2623,11 @@ int main(int argc, char **argv) {
 	// know the model while charging powered off.
 	sysinfo_load();
 	bootprof_mark("sysinfo_load");
+
+	// The power key's hold to switch on, for the next press from off
+	// (axpcharge.h): the driver has just put its own 1 s back. Ahead of the
+	// charge screen so a start by the cable sets it too; three byte transfers.
+	axpcharge_apply_power_key_on_time();
 
 	// A start by the cable is the charging screen alone, until the power key is
 	// held: before anything else opens the display, the keys or the audio.
@@ -2824,10 +2855,39 @@ int main(int argc, char **argv) {
 #endif
 	};
 
+	// Before the library's worker starts: library_open() times one of its calls
+	// (BOOTPROF_CALL) when the profile is armed.
+	bootprof_arm(gui_cfg.sd_root_path);
+
+	// The music index, beside the thumbnails. Same schema as the stock
+	// player's, so the two can read each other's database.
+	//
+	// A card that cannot be written to keeps its databases in /tmp instead.
+	// They do not survive a reboot, so the library has to be scanned again
+	// each time -- but with no library.db at all, library_scan_start() gives
+	// up at its first line and the scan button does nothing, for any database
+	// and with no message. The thumbnail cache falls back the same way.
+	const char *db_root = NULL;
+	char db_path[600];
+	if (gui_cfg.sd_root_path && gui_cfg.sd_root_path[0]) {
+		db_root = gui_cfg.sd_root_path;
+		if (!storage_sd_writable()) {
+			db_root = "/tmp";
+			mkdir("/tmp/.local", 0755);
+			fprintf(stderr, "main: the card is read-only, so the databases live in /tmp for this session\n");
+		}
+
+		// Before the index opens, because the collation it registers reads it.
+		library_set_skip_articles(config_get_int("player", "skip_articles", 1) != 0);
+
+		snprintf(db_path, sizeof(db_path), "%s/.local/library.db", db_root);
+		library_open_start(db_path); // joined below, before its first use
+		bootprof_mark("library_open started");
+	}
+
 	// Artwork thumbnails are kept on the card, next to the music, so that
 	// browsing a library only ever decodes each cover once -- the same trick
 	// the stock player uses with its own .hiby/.../cache folder.
-	bootprof_arm(gui_cfg.sd_root_path);
 	cover_set_cache_dir(gui_cfg.sd_root_path);
 	profiler_set_notify(profiler_notify);
 	profiler_start(gui_cfg.sd_root_path);
@@ -2851,29 +2911,7 @@ int main(int argc, char **argv) {
 	peq_presets_set_dir(gui_cfg.sd_root_path);
 	bootprof_mark("cover, profiler, waveform, playlists");
 
-	// The music index, beside the thumbnails. Same schema as the stock
-	// player's, so the two can read each other's database.
-	if (gui_cfg.sd_root_path && gui_cfg.sd_root_path[0]) {
-		// A card that cannot be written to keeps its databases in /tmp instead.
-		// They do not survive a reboot, so the library has to be scanned again
-		// each time -- but with no library.db at all, library_scan_start()
-		// gives up at its first line and the scan button does nothing, for any
-		// database and with no message. The thumbnail cache falls back the
-		// same way.
-		const char *db_root = gui_cfg.sd_root_path;
-		if (!storage_sd_writable()) {
-			db_root = "/tmp";
-			mkdir("/tmp/.local", 0755);
-			fprintf(stderr, "main: the card is read-only, so the databases live in /tmp for this session\n");
-		}
-
-		// Before the index opens, because the collation it registers reads it.
-		library_set_skip_articles(config_get_int("player", "skip_articles", 1) != 0);
-
-		char db_path[600];
-		snprintf(db_path, sizeof(db_path), "%s/.local/library.db", db_root);
-		library_open(db_path);
-		bootprof_mark("library_open");
+	if (db_root) {
 		// The same file the app downloads: one index, served as it is.
 		sonixlink_set_db_path(db_path);
 
@@ -2920,6 +2958,10 @@ int main(int argc, char **argv) {
 	// simulator they are not, which is what makes the page testable without
 	// the device.
 	gbdb_set_root(gui_cfg.sd_root_path);
+
+	// The index's first use: everything from here on sees it open.
+	library_open_join();
+	bootprof_mark("library_open joined");
 
 	// Rows pointing into the stream caches are dropped once at boot: a cache
 	// file may be gone, and starring a streamed track goes to the account

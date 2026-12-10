@@ -35,6 +35,8 @@ static char root[256];
 static uint8_t regs[256];
 static uint64_t fake_ms = 1000;
 static bool i2c_broken;
+static bool reg27_stuck; // REG27h ignores writes, for the read-back check
+static int reg27_writes;
 
 static void rooted(char *out, size_t size, const char *path) { snprintf(out, size, "%s%s", root, path); }
 
@@ -83,6 +85,12 @@ static int fake_ioctl(int fd, unsigned long request, ...) {
 	}
 	struct i2c_smbus_ioctl_data *args = arg;
 	if (args->read_write == I2C_SMBUS_WRITE) {
+		if (args->command == 0x27) {
+			reg27_writes++;
+			if (reg27_stuck) {
+				return 0;
+			}
+		}
 		regs[args->command] = args->data->byte;
 	} else {
 		args->data->byte = regs[args->command];
@@ -114,7 +122,9 @@ static int fake_clock_gettime(clockid_t id, struct timespec *ts) {
 // --- what axpcharge.c calls outside itself ---
 
 static const sysinfo_model_t R1 = {.name = "HiBy R1", .pmic_charger = true};
-static const sysinfo_model_t BLAZE = {.name = "TempoTec V3 Blaze", .pmic_charger = true, .cable_charge_policy = true};
+// power_key_on_ms as in sysinfo.c's table.
+static const sysinfo_model_t BLAZE = {
+	.name = "TempoTec V3 Blaze", .pmic_charger = true, .cable_charge_policy = true, .power_key_on_ms = 512};
 static const sysinfo_model_t *model = &R1;
 static bool vbus, otg_host, suppressed;
 
@@ -122,8 +132,11 @@ const sysinfo_model_t *sysinfo_model(void) { return model; }
 bool usb_vbus_present(void) { return vbus; }
 bool usbaudio_active(void) { return otg_host; }
 void system_suppress_charging(bool s) { suppressed = s; }
+static long power_key_setting = -1; // [power] power_key_on_ms; -1: not in the file
 long config_get_int(const char *section, const char *key, long fallback) {
-	(void)section, (void)key;
+	if (strcmp(section, "power") == 0 && strcmp(key, "power_key_on_ms") == 0 && power_key_setting >= 0) {
+		return power_key_setting;
+	}
 	return fallback;
 }
 void config_set_int(const char *section, const char *key, long value) { (void)section, (void)key, (void)value; }
@@ -512,6 +525,52 @@ int main(int argc, char **argv) {
 	get(SWITCH, text2, sizeof(text2));
 	assert(strcmp(text2, "1") == 0);
 	printf("ok   the driver's charger switch never written on the Blaze\n");
+
+	// The power key's hold to switch on, REG27h. The driver's probe leaves
+	// 0x16 there: IRQLEVEL 1.5 s, OFFLEVEL 6 s, ONLEVEL 1 s.
+	model = &R1;
+	regs[0x27] = 0x16;
+	reg27_writes = 0;
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x16 && reg27_writes == 0);
+	printf("ok   R1: REG27h not written\n");
+
+	model = &BLAZE;
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x15 && reg27_writes == 1);
+	printf("ok   Blaze: REG27h 0x16 -> 0x15, ONLEVEL 1 s -> 512 ms, OFFLEVEL and IRQLEVEL kept\n");
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x15 && reg27_writes == 1);
+	printf("ok   Blaze: already 512 ms, nothing written\n");
+
+	regs[0x27] = 0x3e; // every other field at its longest
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x3d);
+	printf("ok   Blaze: REG27h 0x3e -> 0x3d, only bits 1:0 change\n");
+
+	static const struct {
+		long setting;
+		uint8_t want;
+	} settings[] = {{2000, 0x17}, {128, 0x14}, {1000, 0x16}, {300, 0x16}, {0, 0x16}};
+	regs[0x27] = 0x16;
+	for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
+		power_key_setting = settings[i].setting;
+		axpcharge_apply_power_key_on_time();
+		assert(regs[0x27] == settings[i].want);
+	}
+	power_key_setting = -1;
+	printf("ok   power_key_on_ms in the settings: 2000/128/1000 written, 300 and 0 leave it\n");
+
+	regs[0x27] = 0x16;
+	reg27_stuck = true;
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x16);
+	reg27_stuck = false;
+	i2c_broken = true;
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x16);
+	i2c_broken = false;
+	printf("ok   a write that does not read back, or no answer: REG27h as it was\n");
 
 	char cmd[300];
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);

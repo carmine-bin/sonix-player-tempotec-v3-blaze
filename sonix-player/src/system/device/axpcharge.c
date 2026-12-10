@@ -48,6 +48,7 @@ bool axpcharge_reg_write(uint8_t reg, uint8_t value) {
 	(void)value;
 	return false;
 }
+void axpcharge_apply_power_key_on_time(void) {}
 
 #else
 
@@ -815,5 +816,64 @@ bool axpcharge_cable_settled(void) {
 
 bool axpcharge_reg_read(uint8_t reg, uint8_t *value) { return axp_read(reg, value); }
 bool axpcharge_reg_write(uint8_t reg, uint8_t value) { return axp_write(reg, value); }
+
+// ---------------------------------------------------------------------------
+// The power key's hold to switch on (axpcharge_apply_power_key_on_time)
+// ---------------------------------------------------------------------------
+
+// REG27h, IRQLEVEL/OFFLEVEL/ONLEVEL (AXP2101 datasheet V1.4, 6.13.2.24), all
+// three reset only by a power-on reset:
+//   [7:6] reserved, read 0
+//   [5:4] IRQLEVEL, the long-press interrupt: 1, 1.5, 2, 2.5 s
+//   [3:2] OFFLEVEL, the hold that forces a power-off: 4, 6, 8, 10 s
+//   [1:0] ONLEVEL, the hold that switches on from off: 128 ms, 512 ms, 1 s, 2 s
+// axp2101.ko's probe keeps [5:2] (andi 0x3c) and writes [1:0] from its pdata.
+#define AXP_REG_KEY_LEVELS 0x27
+#define AXP_ONLEVEL_MASK 0x03u
+static const int ONLEVEL_MS[4] = {128, 512, 1000, 2000};
+static const int OFFLEVEL_S[4] = {4, 6, 8, 10};
+
+void axpcharge_apply_power_key_on_time(void) {
+	const sysinfo_model_t *model = sysinfo_model();
+	long ms = config_get_int("power", "power_key_on_ms", model ? model->power_key_on_ms : 0);
+	if (ms <= 0) {
+		return;
+	}
+	int code = -1;
+	for (int i = 0; i < 4; i++) {
+		if (ONLEVEL_MS[i] == ms) {
+			code = i;
+		}
+	}
+	if (code < 0) {
+		printf("pmic: power_key_on_ms = %ld is not 128, 512, 1000 or 2000; power key left as it is\n", ms);
+		return;
+	}
+
+	uint8_t before;
+	if (!axp_read(AXP_REG_KEY_LEVELS, &before)) {
+		printf("pmic: REG27h does not answer; power key left as it is\n");
+		return;
+	}
+	if ((before & AXP_ONLEVEL_MASK) == (uint8_t)code) {
+		printf("pmic: power key switches on after %d ms (REG27h 0x%02x), power-off hold %d s\n", ONLEVEL_MS[code],
+			   before, OFFLEVEL_S[(before >> 2) & 3u]);
+		return;
+	}
+
+	// Only ONLEVEL changes; the byte is read back whole, and anything but
+	// exactly that one field changed puts the old byte back.
+	uint8_t want = (uint8_t)((before & ~AXP_ONLEVEL_MASK) | (uint8_t)code);
+	uint8_t after = 0;
+	if (!axp_write(AXP_REG_KEY_LEVELS, want) || !axp_read(AXP_REG_KEY_LEVELS, &after) || after != want) {
+		bool restored = axp_write(AXP_REG_KEY_LEVELS, before);
+		printf("pmic: REG27h 0x%02x -> 0x%02x read back 0x%02x; old value %s\n", before, want, after,
+			   restored ? "put back" : "could not be put back");
+		return;
+	}
+	printf("pmic: power key switches on after %d ms, was %d ms (REG27h 0x%02x -> 0x%02x), power-off hold %d s "
+		   "kept\n",
+		   ONLEVEL_MS[code], ONLEVEL_MS[before & AXP_ONLEVEL_MASK], before, after, OFFLEVEL_S[(after >> 2) & 3u]);
+}
 
 #endif /* HOST_BUILD */

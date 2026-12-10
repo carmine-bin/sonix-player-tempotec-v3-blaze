@@ -34,6 +34,7 @@
 #include "src/system/audio/eq.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/gearboy/gbdb.h"
+#include "src/system/input/evdevinfo.h"
 #include "src/system/input/hookclicks.h"
 #include "src/system/input/keymap.h"
 #include "src/system/core/panel.h"
@@ -2138,19 +2139,13 @@ static void start_builtin_input_threads(void) {
 		if ((size_t)snprintf(node, sizeof(node), "/dev/input/%s", e->d_name) >= sizeof(node)) {
 			continue;
 		}
-		int fd = open(node, O_RDONLY | O_CLOEXEC);
-		if (fd < 0) {
-			continue;
-		}
-		char name[128] = {0};
-		bool named = ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0;
-		close(fd);
-		if (!named || (touch && strcmp(node, touch) == 0)) {
+		evdev_info_t info;
+		if ((touch && strcmp(node, touch) == 0) || !evdev_info(node, &info)) {
 			continue;
 		}
 		for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
-			if (strcmp(name, NAMES[i]) == 0) {
-				printf("input: %s is a built-in button device (%s)\n", node, name);
+			if (strcmp(info.name, NAMES[i]) == 0) {
+				printf("input: %s is a built-in button device (%s)\n", node, info.name);
 				start_input_thread(node, false);
 				found++;
 				break;
@@ -2180,8 +2175,9 @@ static void start_builtin_input_threads(void) {
 // loaded in.
 //
 // So the name is matched, not the number, which is what the stock binary does
-// too (enumerate /dev/input, ask EVIOCGNAME, compare the "earpods_" prefix).
-// Prefix matching for the same reason it uses one: the device name comes from
+// too (enumerate /dev/input, ask EVIOCGNAME, compare the "earpods_" prefix);
+// the name is read from sysfs here, which is the same string without an open
+// and a close of the node (evdevinfo.h). Prefix matching for the same reason it uses one: the device name comes from
 // the platform name, and HiBy left the door open to a second module of the same
 // family.
 #ifndef HOST_BUILD
@@ -2202,17 +2198,9 @@ static void start_headset_input_thread(void) {
 			continue;
 		}
 
-		int fd = open(node, O_RDONLY);
-		if (fd < 0) {
-			continue;
-		}
-
-		char name[128] = {0};
-		bool is_headset = ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 && strncmp(name, "earpods_", 8) == 0;
-		close(fd);
-
-		if (is_headset) {
-			printf("input: %s is the headset remote (%s)\n", node, name);
+		evdev_info_t info;
+		if (evdev_info(node, &info) && strncmp(info.name, "earpods_", 8) == 0) {
+			printf("input: %s is the headset remote (%s)\n", node, info.name);
 			start_input_thread(node, true);
 		}
 	}

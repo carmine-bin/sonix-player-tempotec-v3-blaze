@@ -3,8 +3,32 @@
 
 # Start mounting UBIFS userdata (/dev/mtd6) immediately in the background;
 # it needs no .ko modules and overlaps its ~210 ms attach/recovery with insmod.
+#
+# Once it is mounted (not before: both read the same NAND, and S21 waits on
+# the mount), the same worker warms the page cache with what sonix_player
+# reads off the squashfs before its first frame, at nice 19 while the modules
+# below sleep through the panel and touch resets: the executable whole (its
+# 4.4 MB of code it reads and pins after the first frame anyway; the 2.5 MB of
+# icons and tables behind it only sit in reclaimable cache), libasound and
+# libm, and of the two UI fonts the parts FreeType reads for
+# Latin text -- the first 256 KB (CFF header, charset, the glyph offset index,
+# glyphs 0-1000) and the last 256 KB (Private dict, cmap, hmtx, GPOS/GSUB) --
+# not the 6 MB of CJK glyphs between. The player then faults those pages in
+# from RAM instead of decompressing LZO blocks on its own critical path.
+# Only reads. `touch /usr/data/.sonix_no_prefetch` turns it off to compare boots.
 touch /tmp/.userdata_mounting
-( mount_ubifs.sh userdata /usr/data/; rm -f /tmp/.userdata_mounting ) &
+(
+	mount_ubifs.sh userdata /usr/data/
+	rm -f /tmp/.userdata_mounting
+	[ -e /usr/data/.sonix_no_prefetch ] && exit 0
+	exec nice -n 19 sh -c '
+		cat /usr/bin/sonix_player /usr/lib/libasound.so.2 /lib/libm.so.6
+		for f in /usr/resource/sonix/fonts/default.otf /usr/resource/sonix/fonts/bold.otf; do
+			head -c 262144 "$f"
+			tail -c 262144 "$f"
+		done
+	' </dev/null >/dev/null 2>&1
+) &
 
 # Core platform + PMIC (LCD regulators come from axp2101).
 . ./utils.sh

@@ -79,6 +79,9 @@ static const sysinfo_model_t MODELS[] = {
 		// Its stock hiby_player raises the PMIC's input limit for a wall
 		// charger; the driver alone leaves it at 500 mA.
 		.cable_charge_policy = true,
+		// axp2101.ko's probe sets 1 s at every boot; half a second still
+		// takes a deliberate press, not a brush in a pocket.
+		.power_key_on_ms = 512,
 		// Stock config.json USB DAC identity, distinct from storage (0x32BB:0x0101).
 		.dac_vid = "0x22E1",
 		.dac_pid = "0xF008",

@@ -68,6 +68,21 @@ bool axpcharge_holding(void);
 // suspend so the PMIC keeps the wall-charger current across sleep.
 bool axpcharge_cable_settled(void);
 
+// How long the power key has to be held to switch the player on from off: the
+// AXP2101's ONLEVEL, REG27h[1:0] (128 ms, 512 ms, 1 s or 2 s). axp2101.ko's
+// probe writes 1 s there at every boot, from platform data built into the
+// module (pdata +48 = 1000, axp2101_charger_probe). The PMIC keeps the register
+// while it is off with the battery in -- only a power-on reset clears it -- so
+// what is written here is what the NEXT press from off waits for. The rest of
+// the register is left exactly as found: IRQLEVEL, and OFFLEVEL, the hold
+// that forces a power-off.
+//
+// The model's power_key_on_ms, or [power] power_key_on_ms from the settings
+// when that is set (one of 128, 512, 1000, 2000; 0 leaves the driver's value).
+// Called once at start, before the charge screen, so a start by the cable sets
+// it too. Nothing on the host.
+void axpcharge_apply_power_key_on_time(void);
+
 // One register of the PMIC, read or written over the same bus. Both players
 // have the AXP2101, whichever of them charges. False when it does not answer,
 // and always on the host.

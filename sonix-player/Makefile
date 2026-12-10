@@ -297,7 +297,7 @@ TARGET_OBJS += build_target/icons-$(PANEL_WIDTH).o
 
 $(ICONS_GEN): tools/svg_to_lvgl.py $(wildcard assets/icons/*)
 	@mkdir -p $(dir $@)
-	$(ICON_PYTHON) tools/svg_to_lvgl.py --width $(PANEL_WIDTH) --out $(dir $@)
+	$(ICON_PYTHON) tools/svg_to_lvgl.py --width $(PANEL_WIDTH) --snap --out $(dir $@)
 
 build_host/icons-$(PANEL_WIDTH).o: $(ICONS_GEN)
 	$(CC) $(HOST_CFLAGS) -c $< -o $@

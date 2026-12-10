@@ -16,6 +16,11 @@ icons.c/icons.h there instead; the Makefile does this when PANEL_WIDTH is set:
 
     python3 tools/svg_to_lvgl.py --width 320 --out build_gen
 
+--snap moves each SVG by up to half a pixel, or a symmetric one grows or
+shrinks by up to 5% about its centre, to put its edges on the pixel grid (see
+SNAP_STEPS); the Makefile asks for it at any width but 480, where the drawings
+already sit on the grid they were made for.
+
 Two kinds of icon come out of this:
 
   * SVGs are emitted as ARGB8888 *white* shapes. The colour comes from LVGL at
@@ -35,6 +40,7 @@ except ImportError:
     sys.exit("needs cairosvg and pillow: pip install cairosvg pillow")
 
 import io
+import re
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON_DIR = os.path.join(REPO_ROOT, "assets", "icons")
@@ -473,6 +479,158 @@ COLOR_ICONS = [
 ]
 
 
+# --snap: a drawing made for one grid and scaled to another puts its edges
+# between pixels. Lucide's 24-unit strokes at 20 px are 1.67 px wide and start
+# at multiples of 0.83 px, so every one of them is a grey fringe on both sides.
+#
+# Moving the whole drawing by a fraction of a pixel cannot change a stroke's
+# width, but it can put the edges of most strokes on pixel boundaries: each
+# icon is drawn at a few offsets across, then down, and kept at the one where
+# its edges are least grey. Half a pixel at most; a drawing that would lose ink
+# at its border is not moved that way.
+#
+# Except along an axis where the drawing is its own mirror image -- pause's
+# bars both ways, play's triangle top to bottom, a circle. Those sit centred in
+# their buttons, and half a pixel off centre is the one thing about them the
+# eye catches (pause looked pushed down and to the right). Such a drawing is
+# instead grown or shrunk a little about its centre, which moves its mirrored
+# edges apart or together in step: the centre stays, the symmetry stays, and
+# the edges can still find the grid.
+SNAP_STEPS = (0.0, 0.125, -0.125, 0.25, -0.25, 0.375, -0.375, 0.5)
+SNAP_SCALES = (1.0, 1.01, 0.99, 1.02, 0.98, 1.03, 0.97, 1.04, 0.96, 1.05, 0.95)
+SNAP_MIN_GAIN = 0.05  # changed only for at least 5% less grey
+SNAP_SYMMETRY_TOLERANCE = 0.02  # mirror_gap below this: symmetric
+
+
+def svg_size_units(svg_text):
+    """The drawing's width and height in its own units: viewBox, or the size."""
+    root = re.search(r"<svg\b[^>]*>", svg_text)
+    if not root:
+        return None
+    tag = root.group(0)
+    vb = re.search(r'viewBox\s*=\s*"([^"]+)"', tag)
+    if vb:
+        parts = [float(x) for x in re.split(r"[\s,]+", vb.group(1).strip())]
+        if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
+            return parts[2], parts[3]
+    w = re.search(r'\swidth\s*=\s*"([0-9.]+)', tag)
+    h = re.search(r'\sheight\s*=\s*"([0-9.]+)', tag)
+    if w and h:
+        return float(w.group(1)), float(h.group(1))
+    return None
+
+
+def svg_transformed(svg_text, units, dx, dy, scale):
+    """The same SVG with everything inside the root scaled about the centre of
+    the drawing, then moved by (dx, dy), both in the drawing's units."""
+    root = re.search(r"<svg\b[^>]*>", svg_text)
+    end = svg_text.rfind("</svg>")
+    if not root or end < 0 or root.group(0).endswith("/>"):
+        return None
+    cx, cy = units[0] / 2, units[1] / 2
+    group = '<g transform="translate(%.6f %.6f) scale(%.6f) translate(%.6f %.6f)">' % (
+        cx + dx, cy + dy, scale, -cx, -cy)
+    return svg_text[:root.end()] + group + svg_text[root.end():end] + "</g>" + svg_text[end:]
+
+
+def alpha_fuzz(img):
+    """How grey the edges are, per unit of ink, and the ink itself."""
+    alpha = img.getchannel("A").tobytes()
+    ink = 0
+    fuzz = 0
+    for a in alpha:
+        ink += a
+        fuzz += a * (255 - a)
+    return (fuzz / ink if ink else 0.0), ink
+
+
+def mirror_gap(img, across):
+    """How far the alpha is from its own mirror image about the bitmap's
+    centre line, per unit of ink."""
+    w, h = img.size
+    alpha = img.getchannel("A").tobytes()
+    ink = sum(alpha)
+    if not ink:
+        return 0.0
+    gap = 0
+    for y in range(h):
+        row = y * w
+        mirror_row = (h - 1 - y) * w
+        for x in range(w):
+            mirrored = alpha[row + w - 1 - x] if across else alpha[mirror_row + x]
+            gap += abs(alpha[row + x] - mirrored)
+    return gap / ink
+
+
+def svg_image(svg_path, width, height, snap):
+    """The SVG drawn at width x height, RGBA, snapped to the grid if asked."""
+    if not snap:
+        png = cairosvg.svg2png(url=svg_path, output_width=width, output_height=height)
+        return Image.open(io.BytesIO(png)).convert("RGBA")
+    with open(svg_path, encoding="utf-8") as f:
+        text = f.read()
+    units = svg_size_units(text)
+
+    def draw(dx, dy, scale):
+        """Offsets in pixels of the output."""
+        if dx == 0 and dy == 0 and scale == 1.0:
+            source = text
+        else:
+            source = svg_transformed(text, units, dx * units[0] / width, dy * units[1] / height, scale)
+            if source is None:
+                return None
+        png = cairosvg.svg2png(bytestring=source.encode("utf-8"), output_width=width, output_height=height)
+        return Image.open(io.BytesIO(png)).convert("RGBA")
+
+    base = draw(0, 0, 1.0)
+    if units is None or svg_transformed(text, units, 0, 0, 1.0) is None:
+        return base
+    base_fuzz, base_ink = alpha_fuzz(base)
+    if base_ink == 0:
+        return base
+    gaps = {across: mirror_gap(base, across) for across in (True, False)}
+    pinned = {across: gaps[across] < SNAP_SYMMETRY_TOLERANCE for across in (True, False)}
+
+    def acceptable(img, scale):
+        if img is None:
+            return None
+        fuzz, ink = alpha_fuzz(img)
+        # Ink grows with the square of the scale; any less was lost at the border.
+        if abs(ink - base_ink * scale * scale) > base_ink * 0.01:
+            return None
+        for across in (True, False):
+            if pinned[across] and mirror_gap(img, across) > gaps[across] + SNAP_SYMMETRY_TOLERANCE:
+                return None
+        return fuzz
+
+    best = (0.0, 0.0, 1.0, base_fuzz, base)
+
+    def consider(dx, dy, scale):
+        nonlocal best
+        img = base if (dx, dy, scale) == (0, 0, 1.0) else draw(dx, dy, scale)
+        fuzz = acceptable(img, scale)
+        if fuzz is not None and fuzz < best[3] - 1e-9:
+            best = (dx, dy, scale, fuzz, img)
+
+    if pinned[True] or pinned[False]:
+        for scale in SNAP_SCALES[1:]:
+            consider(0.0, 0.0, scale)
+    scale = best[2]
+    if not pinned[True]:
+        for step in SNAP_STEPS[1:]:
+            consider(step, 0.0, scale)
+    dx = best[0]
+    if not pinned[False]:
+        for step in SNAP_STEPS[1:]:
+            consider(dx, step, scale)
+    if best[3] > base_fuzz * (1 - SNAP_MIN_GAIN):
+        return base
+    return best[4]
+
+
+SNAP = False
+
+
 def render(svg_path, size):
     """SVG -> list of BGRA bytes, forced to white so recolouring works.
 
@@ -480,8 +638,7 @@ def render(svg_path, size):
     (width, height) for the AirPods artwork, which is not square.
     """
     width, height = size if isinstance(size, tuple) else (size, size)
-    png = cairosvg.svg2png(url=svg_path, output_width=width, output_height=height)
-    img = Image.open(io.BytesIO(png)).convert("RGBA")
+    img = svg_image(svg_path, width, height, SNAP)
 
     raw = img.tobytes()  # RGBA, 4 bytes per pixel
     out = bytearray()
@@ -494,8 +651,7 @@ def render(svg_path, size):
 def render_color(path, size):
     """PNG or SVG -> list of BGRA bytes with the original colours kept."""
     if path.lower().endswith(".svg"):
-        png = cairosvg.svg2png(url=path, output_width=size, output_height=size)
-        img = Image.open(io.BytesIO(png)).convert("RGBA")
+        img = svg_image(path, size, size, SNAP)
     else:
         img = Image.open(path).convert("RGBA")
     if img.size != (size, size):
@@ -523,8 +679,10 @@ def ui_px(n, width):
 
 
 def main():
+    global SNAP
     args = sys.argv[1:]
     width = int(args[args.index("--width") + 1]) if "--width" in args else 480
+    SNAP = "--snap" in args
     out_c, out_h = OUT_C, OUT_H
     if "--out" in args:
         out_dir = args[args.index("--out") + 1]

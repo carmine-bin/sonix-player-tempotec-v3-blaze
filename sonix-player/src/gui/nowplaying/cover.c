@@ -46,6 +46,24 @@ void cover_set_backdrop_light(bool light) { backdrop_light = light; }
 
 void cover_set_backdrop_upright(bool upright) { backdrop_upright = upright; }
 
+// Covers shrunk into their box are sharpened a touch and dithered into RGB565
+// (make_scaled). Level 0 makes them exactly as before. The level goes into
+// every key the pictures are cached under -- as nothing at 0, so the pictures
+// already on the card keep their keys -- and a picture made at one level is
+// never shown for another.
+static int image_sharpen;
+
+void cover_set_sharpen(int level) {
+	image_sharpen = level < 0 ? 0 : level > COVER_SHARPEN_MAX ? COVER_SHARPEN_MAX : level;
+}
+
+int cover_sharpen(void) { return image_sharpen; }
+
+static const char *sharpen_tag(void) {
+	static const char *const tags[COVER_SHARPEN_MAX + 1] = {"", "|s1", "|s2"};
+	return tags[image_sharpen];
+}
+
 // ---------------------------------------------------------------------------
 // raw (decoded, RGB888) images
 // ---------------------------------------------------------------------------
@@ -692,6 +710,98 @@ static bool pack_rgb565(const uint8_t *rgb, int w, int h, cover_image_t *out) {
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Sharper covers
+//
+// Shrinking by area (above) is the honest average of what each pixel covers,
+// and at 600 px to 320 that is also the softest a shrink can look. A small
+// unsharp mask after it -- the picture minus a 3x3 binomial blur of itself,
+// added back in part -- brings the edges back without the haloes a wider one
+// draws around faces and lettering. Amounts in 1/256: 0.5 and 0.9. At 1.1 the
+// blocks of a 50 KB cover.jpg already show.
+//
+// Then RGB565 with an ordered dither: a 4x4 Bayer threshold per pixel, the same
+// for all three channels so a grey stays grey, and centred, so on average it
+// rounds rather than truncates and nothing gets darker or tinted. Skies and
+// gradients come out as a fine grain rather than steps.
+// ---------------------------------------------------------------------------
+
+static const uint16_t SHARPEN_AMOUNT[COVER_SHARPEN_MAX + 1] = {0, 128, 230};
+
+static void sharpen_rgb(uint8_t *rgb, int w, int h, int level) {
+	int amount = SHARPEN_AMOUNT[level];
+	if (amount <= 0 || w < 3 || h < 3) {
+		return;
+	}
+	size_t row = (size_t)w * 3;
+	// [1 2 1] across, kept whole (times 4) for the pass down.
+	uint16_t *across = malloc(row * (size_t)h * sizeof(uint16_t));
+	if (!across) {
+		return;
+	}
+	for (int y = 0; y < h; y++) {
+		const uint8_t *in = rgb + (size_t)y * row;
+		uint16_t *out = across + (size_t)y * row;
+		for (int x = 0; x < w; x++) {
+			int l = x > 0 ? x - 1 : 0;
+			int r = x < w - 1 ? x + 1 : w - 1;
+			for (int c = 0; c < 3; c++) {
+				out[x * 3 + c] = (uint16_t)(in[l * 3 + c] + 2 * in[x * 3 + c] + in[r * 3 + c]);
+			}
+		}
+	}
+	for (int y = 0; y < h; y++) {
+		const uint16_t *up = across + (size_t)(y > 0 ? y - 1 : 0) * row;
+		const uint16_t *mid = across + (size_t)y * row;
+		const uint16_t *down = across + (size_t)(y < h - 1 ? y + 1 : h - 1) * row;
+		uint8_t *px = rgb + (size_t)y * row;
+		for (size_t i = 0; i < row; i++) {
+			int blur = (up[i] + 2 * mid[i] + down[i] + 8) >> 4;
+			int v = px[i] + (((px[i] - blur) * amount + 128) >> 8);
+			px[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+		}
+	}
+	free(across);
+}
+
+static const uint8_t BAYER4_INDEX[4][4] = {
+	{0, 8, 2, 10},
+	{12, 4, 14, 6},
+	{3, 11, 1, 9},
+	{15, 7, 13, 5},
+};
+
+// floor(v * max / 255 + (index + 0.5) / 16), exact in integers.
+static inline uint32_t dither_level(uint32_t v, uint32_t max, uint32_t index) {
+	return (v * max * 32 + 255 * (2 * index + 1)) / (255 * 32);
+}
+
+static bool pack_rgb565_ordered(const uint8_t *rgb, int w, int h, cover_image_t *out) {
+	uint16_t *buf = malloc((size_t)w * h * sizeof(uint16_t));
+	if (!buf)
+		return false;
+
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			const uint8_t *px = rgb + ((size_t)y * w + x) * 3;
+			uint32_t index = BAYER4_INDEX[y & 3][x & 3];
+			buf[(size_t)y * w + x] = (uint16_t)((dither_level(px[0], 31, index) << 11) |
+												(dither_level(px[1], 63, index) << 5) | dither_level(px[2], 31, index));
+		}
+	}
+
+	memset(out, 0, sizeof(*out));
+	out->pixels = (uint8_t *)buf;
+	out->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+	out->dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+	out->dsc.header.w = (uint32_t)w;
+	out->dsc.header.h = (uint32_t)h;
+	out->dsc.header.stride = (uint32_t)w * 2;
+	out->dsc.data_size = (uint32_t)w * h * 2;
+	out->dsc.data = out->pixels;
+	return true;
+}
+
 // Builds the visible picture: COVER_FIT_COVER crops to the box's aspect ratio,
 // anything else fits the whole image inside the box.
 static bool make_scaled(const raw_image_t *src, int box_w, int box_h, cover_fit_t fit, cover_image_t *out) {
@@ -731,7 +841,14 @@ static bool make_scaled(const raw_image_t *src, int box_w, int box_h, cover_fit_
 	if (!rgb)
 		return false;
 
-	bool ok = pack_rgb565(rgb, dst_w, dst_h, out);
+	// Sharpened only after a real shrink, a quarter or more: a picture kept at
+	// its size, or blown up, has no softness of the shrink's to take back, and
+	// sharpening an enlargement only draws its steps.
+	int level = image_sharpen;
+	if (level > 0 && crop.w * 4 >= dst_w * 5 && crop.h * 4 >= dst_h * 5) {
+		sharpen_rgb(rgb, dst_w, dst_h, level);
+	}
+	bool ok = level > 0 ? pack_rgb565_ordered(rgb, dst_w, dst_h, out) : pack_rgb565(rgb, dst_w, dst_h, out);
 	free(rgb);
 	return ok;
 }
@@ -2116,10 +2233,10 @@ static uint64_t thumb_hash(const char *path, int box, bool is_dir) {
 
 	char material[700];
 	if (stat(path, &st) == 0) {
-		snprintf(material, sizeof(material), "%s|%d|%c|%lld|%lld%s", path, box, is_dir ? 'd' : 'f',
-				 (long long)st.st_mtime, (long long)st.st_size, epoch);
+		snprintf(material, sizeof(material), "%s|%d|%c|%lld|%lld%s%s", path, box, is_dir ? 'd' : 'f',
+				 (long long)st.st_mtime, (long long)st.st_size, epoch, sharpen_tag());
 	} else {
-		snprintf(material, sizeof(material), "%s|%d|%c|?%s", path, box, is_dir ? 'd' : 'f', epoch);
+		snprintf(material, sizeof(material), "%s|%d|%c|?%s%s", path, box, is_dir ? 'd' : 'f', epoch, sharpen_tag());
 	}
 
 	for (const char *p = material; *p; p++) {
@@ -2305,8 +2422,8 @@ static bool playerart_key(char *out, size_t out_size, uint64_t id, int cw, int c
 	if (!id) {
 		return false;
 	}
-	snprintf(out, out_size, "%016llx|%d|%d|%d|%d|%d%d", (unsigned long long)id, cw, ch, bw, bh, backdrop_light ? 1 : 0,
-			 backdrop_upright ? 1 : 0);
+	snprintf(out, out_size, "%016llx|%d|%d|%d|%d|%d%d%s", (unsigned long long)id, cw, ch, bw, bh, backdrop_light ? 1 : 0,
+			 backdrop_upright ? 1 : 0, sharpen_tag());
 	return true;
 }
 
@@ -2566,8 +2683,8 @@ static bool book_key(char *out, size_t out_size, const char *path, int box_w, in
 		return false;
 	}
 	char material[700];
-	snprintf(material, sizeof(material), "book|%s|%d|%d|%lld|%lld", path, box_w, box_h, (long long)st.st_mtime,
-			 (long long)st.st_size);
+	snprintf(material, sizeof(material), "book|%s|%d|%d|%lld|%lld%s", path, box_w, box_h, (long long)st.st_mtime,
+			 (long long)st.st_size, sharpen_tag());
 	uint64_t h = 1469598103934665603ULL;
 	for (const char *p = material; *p; p++) {
 		h ^= (uint8_t)*p;
@@ -2819,7 +2936,7 @@ bool cover_picture_known(const char *filepath) {
 }
 
 static void player_cover_key(char *out, size_t out_size, uint64_t id, int w, int h) {
-	snprintf(out, out_size, "%016llx|%dx%d|%d", (unsigned long long)id, w, h, PLAYER_COVER_EPOCH);
+	snprintf(out, out_size, "%016llx|%dx%d|%d%s", (unsigned long long)id, w, h, PLAYER_COVER_EPOCH, sharpen_tag());
 }
 
 // A row's JPEG back as the cover it was made from. Its size has to be the one

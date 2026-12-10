@@ -21,6 +21,10 @@ void player_play_file(const char *filepath);
 // playback).
 void player_refresh_now_playing(void);
 
+// The cover on show made again, after a change to how covers are processed
+// (cover_set_sharpen).
+void player_cover_reprocess(void);
+
 // Redraws only the artist line, after "Use track artist" has been switched.
 void player_refresh_artist(void);
 

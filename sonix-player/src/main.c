@@ -2889,6 +2889,10 @@ int main(int argc, char **argv) {
 	// browsing a library only ever decodes each cover once -- the same trick
 	// the stock player uses with its own .hiby/.../cache folder.
 	cover_set_cache_dir(gui_cfg.sd_root_path);
+	{
+		const sysinfo_model_t *model = sysinfo_model();
+		cover_set_sharpen(config_get_int("screen", "image_sharpen", model ? model->image_sharpen : 0));
+	}
 	profiler_set_notify(profiler_notify);
 	profiler_start(gui_cfg.sd_root_path);
 

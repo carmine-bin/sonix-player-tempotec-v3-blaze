@@ -3460,6 +3460,14 @@ static void reload_cover(const char *filepath) {
 	}
 }
 
+void player_cover_reprocess(void) {
+	if (cover_img && cover_shown_path[0]) {
+		cover_id_state = COVER_ID_IDLE;
+		cover_incoming_id = 0;
+		reload_cover(cover_shown_path);
+	}
+}
+
 // A track change.
 //
 // The next track of a record carries the record's cover, and so does the next

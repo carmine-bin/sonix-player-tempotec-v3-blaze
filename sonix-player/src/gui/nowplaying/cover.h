@@ -213,6 +213,13 @@ void cover_set_backdrop_light(bool light);
 // backdrop is built; the screensaver's bottom band is never flipped either way.
 void cover_set_backdrop_upright(bool upright);
 
+// How much a cover shrunk into its box is sharpened, 0 (as before) to
+// COVER_SHARPEN_MAX, with an ordered dither into RGB565 at any level above 0.
+// Applies to pictures made from then on; each level is cached apart.
+#define COVER_SHARPEN_MAX 2
+void cover_set_sharpen(int level);
+int cover_sharpen(void);
+
 // ---------------------------------------------------------------------------
 // Browser thumbnails
 //

@@ -88,6 +88,9 @@ static const sysinfo_model_t MODELS[] = {
 		// options can turn it round or off.
 		.subpixel_order = 2,
 		.text_contrast = 1,
+		// Covers shrunk to 320 px or less: a touch of sharpening, and a dither
+		// against the 16-bit panel's steps in skies and gradients.
+		.image_sharpen = 1,
 		// Stock config.json USB DAC identity, distinct from storage (0x32BB:0x0101).
 		.dac_vid = "0x22E1",
 		.dac_pid = "0xF008",

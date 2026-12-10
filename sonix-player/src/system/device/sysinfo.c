@@ -87,7 +87,9 @@ static const sysinfo_model_t MODELS[] = {
 		// blue on the left, the same across the whole picture); Developer
 		// options can turn it round or off.
 		.subpixel_order = 2,
-		.text_contrast = 1,
+		// With MiSans Medium the strokes already have their weight; the
+		// steeper curves were for the thinner Regular.
+		.text_contrast = 0,
 		// Covers shrunk to 320 px or less: a touch of sharpening, and a dither
 		// against the 16-bit panel's steps in skies and gradients.
 		.image_sharpen = 1,

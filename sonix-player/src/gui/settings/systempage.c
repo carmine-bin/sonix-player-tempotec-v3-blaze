@@ -287,6 +287,12 @@ static void build_sysinfo_page(gui_config_t *cfg) {
 	const char *build = sysinfo_build_version();
 	lv_label_set_text(build_value, build[0] ? build : "\xE2\x80\x94");
 
+	// The interface's typeface. MiSans is free to ship, on the condition that
+	// the software says it uses it; a name, so not translated.
+	lv_obj_t *typeface_value = NULL;
+	info_row(container, "system_typeface", &typeface_value);
+	lv_label_set_text(typeface_value, "MiSans (Xiaomi)");
+
 	lv_obj_add_event_cb(sysinfo_screen, sysinfo_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 	switcher_attach_back_gesture(sysinfo_screen);
 	theme_register_refresh(refresh_theme);

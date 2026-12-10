@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/fonts/subpixel.h"
 #include "src/system/core/respath.h"
 #include "src/gui/shell/uiscale.h"
 
@@ -65,6 +66,7 @@ static lv_font_t *open_face(face_t which, int size) {
 	// neither the publisher's italic nor the designer's.
 	lv_font_t *font = lv_freetype_font_create(path, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)ui_px(size),
 											  LV_FREETYPE_FONT_STYLE_NORMAL);
+	subpixel_adopt(font);
 	// Rodin's line is two ems tall -- its hhea line gap is a whole em -- which
 	// sets a book double-spaced. A line of one and a half ems, the em box (0.12
 	// below the baseline to 0.88 above) in the middle of it, is how Japanese

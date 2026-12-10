@@ -80,6 +80,8 @@ typedef struct {
 	bool slow_pan;			   // FBIOPAN_DISPLAY holds the caller 10-16 ms: drawn into RAM, flipped on a thread (main.c)
 	bool cable_charge_policy;  // input and charge current set by the kind of cable, as its stock player does (axpcharge.h)
 	int power_key_on_ms;	   // power-key hold that switches it on, set in the PMIC at start; 0: as the driver left it (axpcharge.h)
+	int subpixel_order;		   // the panel's stripes left to right, picture upright: 0 unknown, 1 RGB, 2 BGR (subpixel.h)
+	int text_contrast;		   // default of the glyph contrast curve, 0-2 (subpixel.h)
 	const char *dac_vid;	   // USB DAC gadget idVendor (NULL -> HiBy's 0x32BB)
 	const char *dac_pid;	   // USB DAC gadget idProduct (NULL -> HiBy's 0x0004, distinct from storage's 0x0101)
 	const char *dac_manufacturer; // USB DAC manufacturer string (NULL -> "HiBy")

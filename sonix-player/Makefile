@@ -198,7 +198,11 @@ TIMER_WRAP = -Wl,--wrap=lv_timer_create -Wl,--wrap=lv_timer_set_cb -Wl,--wrap=lv
 # Three LVGL functions with a shortcut in front of them, for the cost of
 # building pages: src/gui/shell/lvglfast.c says which and why.
 LVGL_FAST_WRAP = -Wl,--wrap=lv_display_send_event -Wl,--wrap=lv_obj_get_display \
-				 -Wl,--wrap=lv_text_ap_strlen -Wl,--wrap=lv_text_ap_proc
+				 -Wl,--wrap=lv_text_ap_strlen -Wl,--wrap=lv_text_ap_proc \
+				 $(SUBPIXEL_WRAP)
+# Text drawn on the panel's colour stripes and the glyph contrast curve:
+# src/gui/fonts/subpixel.c says which and why.
+SUBPIXEL_WRAP = -Wl,--wrap=lv_draw_sw_label -Wl,--wrap=lv_draw_sw_letter -Wl,--wrap=lv_freetype_font_delete
 HOST_LDFLAGS = $(TIMER_WRAP) $(LVGL_FAST_WRAP) $(shell sdl2-config --libs) -lpthread -lm -ldl -lasound $(shell pkg-config --libs freetype2) \
 			   $(shell pkg-config --libs opusfile wavpack)
 #

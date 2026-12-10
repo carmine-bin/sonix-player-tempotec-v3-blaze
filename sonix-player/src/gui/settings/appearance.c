@@ -5,6 +5,7 @@
 #include "lvgl/lvgl.h"
 
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/fonts/subpixel.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/settings/bootlogopage.h"
 #include "src/gui/shell/corners.h"
@@ -26,6 +27,7 @@ static lv_obj_t *battery_percent_toggle;
 static lv_obj_t *statusbar_always_toggle;
 static lv_obj_t *rounded_corners_toggle;
 static lv_obj_t *text_size_pill[2]; // normal / large
+static lv_obj_t *contrast_pill[SUBPIXEL_CONTRAST_MAX + 1];
 // The status bar draws the battery either way; this setting is only about the
 // number beside it, and is on by default.
 static void battery_percent_cb(lv_event_t *e) {
@@ -75,6 +77,24 @@ static void text_size_cb(lv_event_t *e) {
 	config_set_int("ui", "text_size", size);
 	config_save();
 	refresh_text_size_pills();
+}
+
+static void refresh_sharpness_pills(void) {
+	for (int i = 0; i <= SUBPIXEL_CONTRAST_MAX; i++) {
+		settingsrow_pill_active(contrast_pill[i], i == subpixel_contrast());
+	}
+}
+
+// How firmly the glyphs are drawn (subpixel.c): every label is redrawn at once.
+static void contrast_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	int level = (int)(intptr_t)lv_event_get_user_data(e);
+	subpixel_set_contrast(level);
+	config_set_int("screen", "text_contrast", level);
+	config_save();
+	refresh_sharpness_pills();
 }
 
 // Paints the choices: the active one is the filled accent button, the others
@@ -334,6 +354,16 @@ void appearance_init(gui_config_t *cfg) {
 	text_size_pill[FONTS_TEXT_LARGE] =
 		settingsrow_pill(text_size_pills, "appearance_text_large", FONTS_TEXT_LARGE, text_size_cb);
 
+	// How firmly the letters' thin strokes are drawn, for a screen with few
+	// pixels to the inch.
+	static const char *const contrast_tags[SUBPIXEL_CONTRAST_MAX + 1] = {
+		"appearance_contrast_normal", "appearance_contrast_medium", "appearance_contrast_high"};
+	lv_obj_t *contrast_pills;
+	settingsrow_pills(container, "appearance_text_contrast", &contrast_pills);
+	for (int i = 0; i <= SUBPIXEL_CONTRAST_MAX; i++) {
+		contrast_pill[i] = settingsrow_pill(contrast_pills, contrast_tags[i], i, contrast_cb);
+	}
+
 	// A fifth card, and a plain switch: whether the status
 	// bar prints the charge as a number as well as drawing it.
 	settingsrow_toggle(container, "appearance_battery_percentage", &battery_percent_toggle, battery_percent_cb);
@@ -364,8 +394,10 @@ void appearance_init(gui_config_t *cfg) {
 	refresh_clock_buttons();
 	refresh_accent_buttons();
 	refresh_text_size_pills();
+	refresh_sharpness_pills();
 	theme_register_refresh(refresh_buttons);
 	theme_register_refresh(refresh_text_size_pills);
+	theme_register_refresh(refresh_sharpness_pills);
 	theme_register_refresh(refresh_clock_buttons);
 	theme_register_refresh(refresh_accent_buttons);
 }

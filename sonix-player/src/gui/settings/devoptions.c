@@ -3,6 +3,7 @@
 #include "lvgl/lvgl.h"
 
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/fonts/subpixel.h"
 #include "src/gui/settings/processespage.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -150,6 +151,29 @@ static void db_log_toggled_cb(lv_event_t *e) {
 	library_set_log_database(lv_obj_has_state(db_log_switch, LV_STATE_CHECKED));
 }
 
+// Text on the panel's stripes (subpixel.c), applied at once so the orders can
+// be compared on the text of this page. Kept here: the wrong order is worse
+// than none, and the right one is the model's default. The contrast of the
+// glyphs is a matter of taste and lives in Appearance.
+static lv_obj_t *subpixel_pill[3]; // off / RGB / BGR
+
+static void refresh_text_pills(void) {
+	for (int i = 0; i < 3; i++) {
+		settingsrow_pill_active(subpixel_pill[i], i == (int)subpixel_order());
+	}
+}
+
+static void subpixel_pill_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	int order = (int)(intptr_t)lv_event_get_user_data(e);
+	subpixel_set_order((subpixel_order_t)order);
+	config_set_int("screen", "text_subpixel", order);
+	config_save();
+	refresh_text_pills();
+}
+
 static void adb_poll_cb(lv_timer_t *timer) {
 	(void)timer;
 	update_adb_row();
@@ -192,6 +216,15 @@ void devoptions_init(gui_config_t *cfg) {
 	bt_log_name_label = lv_obj_get_child(bt_card, 0);
 	bt_log_path_label = add_path_label(bt_card);
 	add_note(container, "devoptions_bluetooth_log_note");
+
+	lv_obj_t *subpixel_pills;
+	settingsrow_pills(container, "devoptions_text_subpixel", &subpixel_pills);
+	subpixel_pill[SUBPIXEL_OFF] = settingsrow_pill(subpixel_pills, "devoptions_text_off", SUBPIXEL_OFF, subpixel_pill_cb);
+	subpixel_pill[SUBPIXEL_RGB] = settingsrow_pill_text(subpixel_pills, "RGB", SUBPIXEL_RGB, subpixel_pill_cb);
+	subpixel_pill[SUBPIXEL_BGR] = settingsrow_pill_text(subpixel_pills, "BGR", SUBPIXEL_BGR, subpixel_pill_cb);
+	add_note(container, "devoptions_text_subpixel_note");
+	refresh_text_pills();
+	theme_register_refresh(refresh_text_pills);
 
 	// Opens the page showing RAM and running processes. A navigation row with a
 	// chevron, like the developer options entry on the previous page.

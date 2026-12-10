@@ -10,6 +10,7 @@
 #include "lvgl/src/misc/lv_text_private.h"
 
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/fonts/subpixel.h"
 #include "src/gui/shell/gui.h"
 #include "src/system/core/config.h"
 #include "src/system/core/utils.h"
@@ -24,6 +25,9 @@ uint64_t glyphwarm_now_us(void) {
 void glyphwarm_letter(const lv_font_t *font, uint32_t letter) {
 	lv_font_glyph_dsc_t g;
 	if (!lv_font_get_glyph_dsc(font, &g, letter, 0) || g.is_placeholder || g.box_w == 0 || g.box_h == 0) {
+		return;
+	}
+	if (subpixel_warm(&g)) {
 		return;
 	}
 	if (lv_font_get_glyph_bitmap_internal(&g, NULL)) {

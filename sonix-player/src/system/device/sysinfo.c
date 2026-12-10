@@ -82,6 +82,12 @@ static const sysinfo_model_t MODELS[] = {
 		// axp2101.ko's probe sets 1 s at every boot; half a second still
 		// takes a deliberate press, not a brush in a pocket.
 		.power_key_on_ms = 512,
+		// 320 px across: text drawn on the stripes. BGR read off photographs
+		// of white text on the screen (red fringe on the right of every stroke,
+		// blue on the left, the same across the whole picture); Developer
+		// options can turn it round or off.
+		.subpixel_order = 2,
+		.text_contrast = 1,
 		// Stock config.json USB DAC identity, distinct from storage (0x32BB:0x0101).
 		.dac_vid = "0x22E1",
 		.dac_pid = "0xF008",

@@ -10,6 +10,7 @@
 #include "lvgl/lvgl.h"
 #include "lvgl/src/display/lv_display_private.h"
 
+#include "src/gui/fonts/subpixel.h"
 #include "src/gui/shell/uiscale.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
@@ -174,8 +175,12 @@ static lv_font_t *open_face(const char *path, int size) {
 	if (access(path, R_OK) != 0) {
 		return NULL;
 	}
-	return lv_freetype_font_create(path, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)size,
-								   LV_FREETYPE_FONT_STYLE_NORMAL);
+	lv_font_t *font =
+		lv_freetype_font_create(path, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)size, LV_FREETYPE_FONT_STYLE_NORMAL);
+	// Before anything below copies its callbacks: the glyphs come from
+	// subpixel.c, the stripes and the contrast curve with them.
+	subpixel_adopt(font);
+	return font;
 }
 
 // LVGL's FreeType lookup, which every face starts with. A raised face goes
@@ -377,6 +382,7 @@ void fonts_attach_fallbacks(void) {
 }
 
 bool fonts_init(void) {
+	subpixel_init();
 	regular_file = first_present(FONT_DEFAULT_FILES);
 	bold_file = first_present(FONT_BOLD_FILES);
 	for (size_t i = 0; i < SCRIPT_COUNT; i++) {

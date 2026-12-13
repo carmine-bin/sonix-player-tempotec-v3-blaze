@@ -927,3 +927,25 @@ void meterview_create(lv_obj_t *panel, bool (*where)(lv_area_t *rel), bool (*loo
 	timer = lv_timer_create(tick_cb, IDLE_MS, NULL);
 	power_pause_in_standby(timer);
 }
+
+void meterview_layout_changed(void) {
+	if (!page) {
+		return; // the player lays itself out once before the page is built
+	}
+	if (!place()) {
+		// The words came up with the new arrangement: the page goes, as it
+		// would on the next tick, but before a frame is drawn with both.
+		if (progress > 0) {
+			lv_anim_delete(page, progress_exec);
+			progress_apply(0);
+		}
+		return;
+	}
+	// place() moves things only when the area changed. The arrangement has
+	// changed whether it did or not: what goes up ahead of the page is a
+	// different set of widgets now.
+	progress_apply(progress);
+	if (progress > 0) {
+		lv_obj_move_foreground(page);
+	}
+}

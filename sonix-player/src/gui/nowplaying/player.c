@@ -3154,6 +3154,12 @@ static void apply_layout(void) {
 
 	paint_alt_tint();
 	bar_over_player_update(); // Studio's bar blurs nothing of its own
+
+	// The level meter's page, if it is up, is placed over the new arrangement
+	// now rather than on its next tick: until then it would be the old one's
+	// size, with the new one's sleeve and names still in place under it and
+	// Studio's box, just brought to the front, over it.
+	meterview_layout_changed();
 }
 
 // Decides which arrangement the thing now playing gets, and moves the pieces
@@ -5651,9 +5657,9 @@ void player_sheet_attach_drag(lv_obj_t *obj, bool opening) {
 }
 
 // Builds the player sheet: artwork, controls and the poll that drives them.
-// Where the level meter's page goes (meterview.h): over the sleeve as it is
-// drawn now, as the lyrics are. Not while the player is away or the lyrics are
-// up.
+// Where the level meter's page goes (meterview.h): over the sleeve, as the
+// lyrics are, and in Studio over everything above the controls. Not while the
+// lyrics are up.
 static bool meter_where(lv_area_t *rel) {
 	// Not while the lyrics are up. The player being away is not a reason:
 	// the page goes and comes back with it (meterview.c measures only while
@@ -5661,57 +5667,74 @@ static bool meter_where(lv_area_t *rel) {
 	if (lyrics_now || lyrics_progress > 0 || !cover_panel) {
 		return false;
 	}
-	lv_area_t panel, base;
-	lv_obj_get_coords(cover_panel, &panel);
-	if (layout_studio_now && cover_img && !lv_obj_is_hidden(cover_img) &&
-		lv_area_get_width(&cover_img->coords) > ui_px(100)) {
-		lv_obj_get_coords(cover_img, &base); // Studio's sleeve sits inside the panel
-	} else {
-		base = panel;
-		base.y2 = base.y1 + cover_box_w - 1; // the sleeve's square
-	}
-	if (base.y2 > panel.y2) {
-		base.y2 = panel.y2;
-	}
-	rel->x1 = base.x1 - panel.x1;
-	rel->x2 = base.x2 - panel.x1;
-	rel->y1 = base.y1 - panel.y1;
-	rel->y2 = base.y2 - panel.y1;
-	return lv_area_get_height(&base) > ui_px(160);
+	// Studio lays its names, sleeve and format line out over the whole panel,
+	// down to where the controls begin, and the page takes all of it; the
+	// other two have the sleeve's square at the top of the panel. From the
+	// numbers and not from the panel's coordinates: right after a change of
+	// arrangement (meterview_layout_changed()) the panel has its new height
+	// but has not been laid out at it yet.
+	int32_t height = layout_studio_now ? studio_box_h : cover_box_w;
+	rel->x1 = 0;
+	rel->x2 = cover_box_w - 1;
+	rel->y1 = 0;
+	rel->y2 = height - 1;
+	return height > ui_px(160);
 }
 
 // The meter's page coming in (meterview.h): the sleeve goes up and out ahead of
 // it, and the lyrics' look -- the blurred sleeve behind the whole screen, the
 // surfaces over it made clear -- is put on in one step as it starts and taken
 // off as it ends, never faded with the finger. True while that picture is up.
+//
+// Set only when the offset changes: a translation lays the object and its
+// parent out again, and with the page all the way up this is asked once a
+// frame with the same answer.
 static void meter_shift(lv_obj_t *obj, int32_t y) {
 	if (!obj) {
 		return;
 	}
+	lv_style_value_t now;
+	bool set = lv_obj_get_local_style_prop(obj, LV_STYLE_TRANSLATE_Y, &now, 0) == LV_STYLE_RES_FOUND;
 	if (y == 0) {
-		lv_obj_remove_local_style_prop(obj, LV_STYLE_TRANSLATE_Y, 0);
-	} else {
+		if (set) {
+			lv_obj_remove_local_style_prop(obj, LV_STYLE_TRANSLATE_Y, 0);
+		}
+	} else if (!set || now.num != y) {
 		lv_obj_set_style_translate_y(obj, y, 0);
 	}
 }
 
 static bool meter_look(int32_t progress, int32_t height) {
 	bool rest = progress == 0;
-	if (rest || !lyrics_look_on) {
+	// At rest the look is handed back, unless the words are what is up now:
+	// then it is theirs.
+	if (rest ? lyrics_progress == 0 : !lyrics_look_on) {
 		lyrics_look(!rest);
 	}
 	int32_t away = -height * progress / 1000;
-	if (layout_studio_now) {
-		meter_shift(studio_cover, away);
-		meter_shift(studio_empty, away);
-		meter_shift(studio_quality, away);
-	} else {
-		meter_shift(cover_img, away);
-		meter_shift(cover_placeholder_icon, away);
-		if (layout_alt_now) {
-			meter_shift(alt_text_col, away);
-			meter_shift(alt_fav_circle, away);
-		}
+
+	// What goes up ahead of the page in the arrangement on show, and nothing
+	// in the other two: an arrangement changed under the page
+	// (meterview_layout_changed()) finds what the one before had moved back in
+	// its place.
+	int32_t studio = layout_studio_now ? away : 0;
+	int32_t sleeve = layout_studio_now ? 0 : away;
+	int32_t pills = !layout_studio_now && layout_alt_now ? away : 0;
+
+	// Studio's names and ellipsis, its sleeve, the format line and the marks
+	// under the ellipsis are all on its box, which goes as one. The chevron is
+	// not, and stays.
+	meter_shift(studio_box, studio);
+	meter_shift(cover_img, sleeve);
+	meter_shift(cover_placeholder_icon, sleeve);
+	meter_shift(alt_text_col, pills);
+	meter_shift(alt_fav_circle, pills);
+	// In the other two the marks sit in the sleeve's corner, where the page
+	// puts its CLIP, and the page is clear over the blurred sleeve: they go
+	// with the sleeve. In Studio they are on the box and travel with it.
+	lv_obj_t *const marks[] = {live_badge, qobuz_badge, tidal_badge, podcast_badge};
+	for (size_t i = 0; i < sizeof(marks) / sizeof(marks[0]); i++) {
+		meter_shift(marks[i], sleeve);
 	}
 	return !rest && (layout_studio_now ? current_backdrop.pixels != NULL : lyrics_look_on);
 }

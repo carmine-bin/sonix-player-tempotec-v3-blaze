@@ -56,4 +56,10 @@ bool meterview_is_up(void);
 // the page is drawn clear over it then, on a dark ground of its own otherwise.
 void meterview_create(lv_obj_t *panel, bool (*where)(lv_area_t *rel), bool (*look)(int32_t progress, int32_t height));
 
+// The player's arrangement has just changed, with the page up or not: the page
+// is placed again at once, `look` told again where it is so the new
+// arrangement is moved out of its way and the old one put back, and the page
+// brought back in front of whatever the new arrangement put up.
+void meterview_layout_changed(void);
+
 #endif /* METERVIEW_H */

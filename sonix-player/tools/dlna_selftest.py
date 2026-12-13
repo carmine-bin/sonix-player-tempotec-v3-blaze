@@ -7,7 +7,8 @@ Verifies all six Music Assistant / UPnP MediaRenderer defects:
   2) Legacy malformed UDN in dlna_uuid is replaced with a valid RFC 4122 v4
      UUID and persisted stably across restarts.
   3) http_stream_open/read decodes Transfer-Encoding: chunked and unknown-
-     Content-Length streams byte-for-byte without corruption.
+     Content-Length streams byte-for-byte without corruption, ICY metadata
+     inside the chunked body included (radio).
   4) UPnP HTTP port stays fixed across restarts.
   5) GetProtocolInfo advertises FLAC/MP3 (no raw L16).
   6) Truthful state machine: Play enters TRANSITIONING (not PLAYING) with
@@ -134,6 +135,137 @@ def test_http_chunked(http_bin, tmpdir):
         with open(out2, "rb") as f:
             got2 = f.read()
         assert got2 == payload[:12345]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def icy_interleave(audio, metaint, blocks):
+    """Returns `audio` with an ICY block after every `metaint` bytes, and the
+    (start, end) of each block in the result. `blocks` is cycled through."""
+    body, spans = bytearray(), []
+    for n, pos in enumerate(range(0, len(audio), metaint)):
+        piece = audio[pos : pos + metaint]
+        body += piece
+        if len(piece) == metaint:
+            text = blocks[n % len(blocks)]
+            units = (len(text) + 15) // 16
+            start = len(body)
+            body += bytes([units]) + text.ljust(units * 16, b"\0")
+            spans.append((start, len(body)))
+    return bytes(body), spans
+
+
+def test_http_chunked_icy(http_bin, tmpdir):
+    """Radio: chunked framing with ICY metadata inside the chunked body."""
+    audio = bytes((i * 37 + (i >> 8)) & 0xFF for i in range(70001))
+    title = "Guns N' Roses - Rock 'n' Roll; \u00e9"
+    last = f"StreamTitle='{title}';StreamUrl='';".encode("utf-8")
+    blocks = [b"StreamTitle='First';", b"", b"StreamTitle='" + b"x" * 200 + b"';" + b" " * 3800, last, b""]
+
+    # Where the body is cut into chunks, given it and the spans of its blocks.
+    plans = {
+        "one-chunk": lambda body, spans: [],
+        "bytewise": lambda body, spans: range(1, len(body)),
+        "odd": lambda body, spans: range(1021, len(body), 1021),
+        # Around every block: before the length byte, after it, inside the
+        # payload (twice) and right after it.
+        "straddle": lambda body, spans: [
+            c for s, e in spans for c in (s, s + 1, s + 2, (s + e) // 2, e)
+        ],
+    }
+    # The two from the field, and one small enough to put several blocks inside
+    # the 8 KB read that also carries the headers.
+    metaints = (16000, 16384, 500)
+
+    paths = {}
+    for metaint in metaints:
+        # Stop where the block just sent is `last`, plus a tail of audio.
+        intervals = len(audio) // metaint
+        intervals -= (intervals - 4) % len(blocks)
+        want = audio[: intervals * metaint + 321]
+        body, spans = icy_interleave(want, metaint, blocks)
+        for name, plan in plans.items():
+            cuts = sorted({c for c in plan(body, spans) if 0 < c < len(body)})
+            chunks = [body[a:b] for a, b in zip([0] + cuts, cuts + [len(body)])]
+            wire = b"".join(b"%x\r\n%s\r\n" % (len(c), c) for c in chunks) + b"0\r\n\r\n"
+            paths[f"/{metaint}/{name}"] = (metaint, wire, want, True)
+
+    # Broken framing, which must end in an error and with no audio past it.
+    cut = icy_interleave(audio[:501], 500, blocks)[0][:510]
+    tail = audio[:16] + b"\r\n0\r\n\r\n"
+    paths["/cut-in-metadata"] = (500, b"%x\r\n%s\r\n0\r\n\r\n" % (len(cut), cut), audio[:500], False)
+    paths["/size-trailing-junk"] = (500, b"10zz\r\n" + tail, b"", False)
+    paths["/size-prefix"] = (500, b"0x10\r\n" + tail, b"", False)
+    paths["/size-overflow"] = (500, b"f" * 17 + b"\r\n" + tail, b"", False)
+    paths["/chunk-too-long"] = (500, b"f\r\n" + tail, audio[:15], False)
+
+    seen_encodings = set()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        wbufsize = 1 << 20  # headers and first body bytes leave in one segment
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            seen_encodings.add(self.headers.get("Accept-Encoding"))
+            if self.path == "/moved":
+                self.send_response(302)
+                self.send_header("Location", f"//127.0.0.1:{port}/16000/odd")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if self.path not in paths:
+                self.send_error(404)
+                return
+            metaint, wire, _, _ = paths[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("icy-name", "Test FM")
+            self.send_header("icy-metaint", str(metaint))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(wire)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    out = os.path.join(tmpdir, "icy.out")
+
+    def fetch(path):
+        return subprocess.run(
+            [http_bin, f"http://127.0.0.1:{port}{path}", out], capture_output=True, text=True, timeout=30
+        )
+
+    try:
+        for path, (metaint, _, want, ok) in paths.items():
+            res = fetch(path)
+            with open(out, "rb") as f:
+                got = f.read()
+            assert got == want, f"{path}: audio mismatch: {len(got)} vs {len(want)}; {res}"
+            if not ok:
+                assert res.returncode != 0 and "returned error" in res.stderr, (path, res)
+                continue
+            assert res.returncode == 0, (path, res)
+            lines = res.stdout.splitlines()
+            assert "chunked=1" in lines[0], (path, lines)
+            assert f"icy_metaint={metaint}" in lines, (path, lines)
+            assert f"stream_title={title}" in lines, (path, lines)
+
+        # A redirect that names a host but no scheme.
+        res = fetch("/moved")
+        assert res.returncode == 0 and f"stream_title={title}" in res.stdout.splitlines(), res
+
+        # A station that says no leaves a line in the log.
+        res = fetch("/missing")
+        assert res.returncode != 0 and "http: stream 127.0.0.1/missing -> status 404" in res.stderr, res
+
+        assert seen_encodings == {"identity"}, seen_encodings
     finally:
         srv.shutdown()
         srv.server_close()
@@ -413,6 +545,7 @@ def main():
     dmrd_bin, http_bin = sys.argv[1], sys.argv[2]
     with tempfile.TemporaryDirectory(prefix="dlna-selftest-") as tmpdir:
         test_http_chunked(http_bin, tmpdir)
+        test_http_chunked_icy(http_bin, tmpdir)
         test_dmrd(dmrd_bin, tmpdir)
     print("dlna_selftest: all checks passed")
 

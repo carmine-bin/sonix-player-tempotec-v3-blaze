@@ -1802,8 +1802,18 @@ static void *radio_buffer_main(void *arg) {
 			continue;
 		}
 		b->ended = true;
+		bool stopping = b->stop;
 		pthread_cond_broadcast(&b->filled);
 		pthread_mutex_unlock(&b->lock);
+
+		// A station that ends by itself says why, once. A stop the player asked
+		// for is not news, whichever of the two ways it came: b->stop, or a wake
+		// straight from radio_stop().
+		if (b->stream && !stopping && b->stream->end != HTTP_STREAM_WOKEN) {
+			char why[192];
+			fprintf(stderr, "radio: stream ended after %lld bytes: %s\n", b->written,
+					http_stream_end_text(b->stream, why, sizeof(why)));
+		}
 		break;
 	}
 	return NULL;
@@ -2818,6 +2828,10 @@ static bool play_one_connection(const char *url, unsigned mine, char *redirect, 
 		if (!ended && have < RADIO_IN_BUFFER) {
 			int got = radio_buffer_read(&radio_buffer, input + have, RADIO_IN_BUFFER - have);
 			if (got <= 0) {
+				if (!still_mine(mine)) {
+					clean = true; // stopped: the slack below is not worth decoding
+					break;
+				}
 				ended = true; // the station closed, or went quiet past the timeout
 			} else {
 				have += got;

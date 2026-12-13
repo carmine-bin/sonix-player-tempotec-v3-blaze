@@ -1,5 +1,5 @@
 // Minimal host harness for http_stream_open() / http_stream_read() used by
-// tools/dlna_selftest.py to verify chunked and unknown-length HTTP streams.
+// tools/dlna_selftest.py to verify chunked, unknown-length and ICY HTTP streams.
 
 #include "src/system/net/http.h"
 
@@ -47,5 +47,9 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	printf("chunked=%d content_length=%ld content_type=%s\n", st.chunked ? 1 : 0, st.content_length, st.content_type);
+	printf("icy_metaint=%d\n", st.icy_metaint);
+	if (st.stream_title[0]) {
+		printf("stream_title=%s\n", st.stream_title);
+	}
 	return 0;
 }

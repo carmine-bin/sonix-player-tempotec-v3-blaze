@@ -122,6 +122,19 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 // the Location past the fourth kilobyte and close to a kilobyte long.
 #define HTTP_HEADER_BUFFER 8192
 
+// Why the read that ended a stream -- the one where http_stream_read() returned
+// 0 or -1 -- came back with nothing. Recorded for the log: a station that
+// drops, one that goes quiet and one whose framing breaks all look the same
+// from the return value alone.
+typedef enum {
+	HTTP_STREAM_READING = 0, // nothing has ended it yet
+	HTTP_STREAM_EOF,		 // the server closed it, or sent the last chunk (read returned 0)
+	HTTP_STREAM_TIMEOUT,	 // nothing arrived for the whole receive timeout (EAGAIN)
+	HTTP_STREAM_IO_ERROR,	 // the socket or TLS read failed; end_errno says how
+	HTTP_STREAM_FRAMING,	 // chunked or ICY framing that does not add up; end_framing says where
+	HTTP_STREAM_WOKEN,		 // http_stream_wake(): stopped on purpose
+} http_stream_end_t;
+
 // A stream whose body is read a piece at a time.
 typedef struct {
 	int fd;
@@ -169,6 +182,14 @@ typedef struct {
 	// http_stream_read(); the caller polls it.
 	char stream_title[256];
 	bool title_changed;
+
+	// How the stream ended; see http_stream_end_t and http_stream_end_text().
+	// Written by the thread that reads, except `woken`, which
+	// http_stream_wake() sets from whichever thread stops the stream.
+	http_stream_end_t end;
+	int end_errno;			 // HTTP_STREAM_IO_ERROR: errno, 0 when TLS failed without one
+	const char *end_framing; // HTTP_STREAM_FRAMING: what was wrong
+	bool woken;
 } http_stream_t;
 
 // Connects, sends the request (asking for ICY metadata), reads the response
@@ -194,7 +215,14 @@ void http_stream_close(http_stream_t *st);
 //
 // This is what makes stopping a station immediate: without it a station whose
 // server has gone quiet holds its thread for the whole receive timeout.
+//
+// The read it ends records HTTP_STREAM_WOKEN, not the close it caused, so the
+// reader can tell a stop it was asked for from a station that went away.
 void http_stream_wake(http_stream_t *st);
+
+// One line saying how the stream ended, for the log: st->end with its errno or
+// framing detail. Returns either `buf` or a constant string.
+const char *http_stream_end_text(const http_stream_t *st, char *buf, size_t size);
 
 // Why the last http_get() or http_stream_open() on THIS thread failed, when
 // the reason is one a person could act on -- a device clock so wrong that

@@ -1,9 +1,10 @@
 // Host self-check for the DSD -> PCM filter (src/system/decode/dsd.c).
 //
-// Writes a one-second stereo .dsf holding a 1 kHz sine at half of DSD full
-// scale, for each rate from DSD64 to DSD512, plays it through dsd_to_pcm() and
-// checks the frequency and the level of what comes out, and that the samples
-// are, to the bit, the filter's own definition worked out the long way. Also
+// Writes a one-second stereo .dsf holding a 1 kHz sine at half of SACD's 0 dB,
+// for each rate from DSD64 to DSD512, plays it through dsd_to_pcm() and checks
+// the frequency and the level of what comes out (-9.03 dBFS: SACD's 0 dB sits
+// at -3), and that the samples are the filter's own definition worked out the
+// long way -- the CIC and the compensation filter -- to the bit. Also
 // prints how long the filter took per second of audio, the figure to scale for
 // the device.
 //
@@ -90,19 +91,36 @@ static void write_dsf(const char *path, uint32_t rate) {
 	free(ch[1]);
 }
 
-// The filter the long way: the fourth-order CIC of one output period as one
+// The CIC the long way: the fourth-order CIC of one output period as one
 // plain convolution over the bits of the left channel. Output i's window
-// starts three periods before its own; the gain and the clamp as in dsd.c.
-static int32_t reference(const unsigned char *bits, const int32_t *h, int len, int period, uint64_t i) {
-	int sum_bits = 4 * (int)log2(period);
+// starts three periods before its own.
+static int64_t cic_reference(const unsigned char *bits, const int32_t *h, int len, int period, uint64_t i) {
 	int64_t start = ((int64_t)i - 3) * period, acc = 0;
 	for (int m = 0; m < len; m++) {
 		int64_t n = start + m;
 		acc += (bits[n / 8] >> (n % 8)) & 1 ? h[m] : -h[m];
 	}
-	int64_t top = (1 << (sum_bits - 1)) - 1;
-	acc = acc > top ? top : acc < -top ? -top : acc;
-	return (int32_t)((uint32_t)acc << (32 - sum_bits));
+	return acc;
+}
+
+// Then the compensation filter over the CIC's last outputs, the gain's shift
+// and the clamp, in the same integers as dsd.c.
+static int32_t reference(const unsigned char *bits, const int32_t *h, int len, int period, uint64_t i) {
+	int taps;
+	const int32_t *fir = dsd_pcm_filter(&taps);
+	int half = taps / 2;
+	int64_t x[64] = {0};
+	assert(taps <= 64);
+	for (int k = 0; k < taps; k++) {
+		x[k] = cic_reference(bits, h, len, period, i - (uint64_t)(taps - 1) + (uint64_t)k);
+	}
+	int64_t y = (int64_t)fir[half] * x[half];
+	for (int k = 0; k < half; k++) {
+		y += (int64_t)fir[k] * (x[k] + x[taps - 1 - k]);
+	}
+	int shift = 4 * (int)log2(period) - 1;
+	int64_t v = (y + ((int64_t)1 << (shift - 1))) >> shift;
+	return (int32_t)(v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : v);
 }
 
 static double seconds_now(void) {
@@ -149,10 +167,10 @@ int main(int argc, char **argv) {
 		printf("DSD%-3d  %.1f Hz  %+.2f dBFS peak  filter %.1f ms per second of audio\n", multiples[m], hz, db,
 			   took * 1000);
 		assert(fabs(hz - TONE_HZ) < 2.0);
-		assert(fabs(db - -6.02) < 0.5);
+		assert(fabs(db - -9.03) < 0.5);
 
-		// Bit for bit, from the start and across a slab boundary (16384 frames
-		// at DSD64, every 2048 at DSD512) and the passes inside one.
+		// Bit for bit against the long way, across a slab boundary (16384
+		// frames at DSD64, every 2048 at DSD512) and the passes inside one.
 		int period = multiples[m] / 4, len = period;
 		int32_t *h = calloc(4 * (size_t)period, sizeof(int32_t)), *next = calloc(4 * (size_t)period, sizeof(int32_t));
 		unsigned char *bits = malloc(rate / 8);
@@ -170,7 +188,8 @@ int main(int argc, char **argv) {
 			memcpy(h, next, 4 * (size_t)period * sizeof(int32_t));
 		}
 		modulate(bits, rate, rate, 0);
-		for (uint64_t i = 3; i < 17000; i = i == 5000 ? 16000 : i + 1) {
+		// From the first output whose whole window is past the start.
+		for (uint64_t i = 33; i < 17000; i = i == 5000 ? 16000 : i + 1) {
 			assert(pcm[i * 2] == reference(bits, h, len, period, i));
 		}
 		free(bits);

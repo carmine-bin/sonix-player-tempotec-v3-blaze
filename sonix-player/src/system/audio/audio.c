@@ -5,16 +5,18 @@
 #include "src/system/decode/decode.h"
 #include "src/system/decode/growfile.h"
 #include "src/system/decode/sndfile.h"
-#include "src/system/audio/replaygain.h"
 #include "src/system/audio/speed.h"
 #include "src/system/audio/swvolume.h"
 #include "src/system/audio/usbaudio.h"
-#include "src/system/audio/eq.h"
+#include "src/system/dsp/dsp.h"
+#include "src/system/dsp/downmix.h"
+#include "src/system/dsp/resample.h"
 #include "src/system/audio/decimate.h"
 #include "src/system/core/config.h"
 #include "src/system/device/power.h"
 #include "src/system/core/utils.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -228,9 +230,14 @@ static const void *s24_from_s32(s24_scratch_t *scratch, const void *buf, size_t 
 		scratch->data = grown;
 		scratch->capacity = samples;
 	}
+	// Rounded to the nearest 24-bit step, not shifted: a shift truncates, which
+	// is half a step of offset and a floor 6 dB higher (-143 dBFS instead of
+	// -149) on whatever the effects made. A source of 24 bits or fewer has a
+	// zero low byte and comes out exactly as the shift gave it.
 	const int32_t *in = buf;
 	for (size_t i = 0; i < samples; i++) {
-		scratch->data[i] = in[i] >> 8;
+		int64_t v = ((int64_t)in[i] + 128) >> 8;
+		scratch->data[i] = v > 8388607 ? 8388607 : (int32_t)v;
 	}
 	return scratch->data;
 }
@@ -534,72 +541,12 @@ bool audio_output_is_bluetooth(void) { return output_is_bluetooth(); }
 // would cross-fade them, so this is the honest version of the effect -- the
 // last seconds of a track ramp down to silence and the first seconds of the
 // next ramp up from it. Back to back, that is what a listener hears as a
-// cross-fade.
-//
-// The gain is Q10 fixed point (1024 = unity): plain integer multiplies on the
-// sample, no floating point anywhere near the per-sample path.
+// cross-fade. The gain and the ramp are src/system/dsp/dsp.c's; each block
+// hands it the position of its first frame and of the one after its last.
 // ---------------------------------------------------------------------------
 
-static volatile bool fade_enabled;
-static volatile int fade_secs = 3;
+void audio_set_fade(bool enabled, int seconds) { dsp_fade_set(enabled, seconds); }
 
-void audio_set_fade(bool enabled, int seconds) {
-	if (seconds < 1) {
-		seconds = 1;
-	}
-	if (seconds > 12) {
-		seconds = 12;
-	}
-	fade_enabled = enabled;
-	fade_secs = seconds;
-	fprintf(stderr, "audio: fade %s (%d s)\n", enabled ? "on" : "off", seconds);
-}
-
-// 0..1024 for a position in the track. Unity everywhere but the two ends.
-static int fade_gain_q10(double pos_secs, double total_secs) {
-	if (!fade_enabled) {
-		return 1024;
-	}
-
-	double span = (double)fade_secs;
-	int gain = 1024;
-
-	if (pos_secs < span) {
-		int in_gain = (int)((pos_secs / span) * 1024.0);
-		gain = in_gain < gain ? in_gain : gain;
-	}
-	if (total_secs > span * 2 && pos_secs > total_secs - span) {
-		double left = total_secs - pos_secs;
-		int out_gain = left > 0 ? (int)((left / span) * 1024.0) : 0;
-		gain = out_gain < gain ? out_gain : gain;
-	}
-
-	if (gain < 0) {
-		gain = 0;
-	}
-	if (gain > 1024) {
-		gain = 1024;
-	}
-	return gain;
-}
-
-static void fade_apply_s16(short *samples, int count, int gain) {
-	if (gain >= 1024) {
-		return;
-	}
-	for (int i = 0; i < count; i++) {
-		samples[i] = (short)(((int)samples[i] * gain) >> 10);
-	}
-}
-
-static void fade_apply_s32(int32_t *samples, int count, int gain) {
-	if (gain >= 1024) {
-		return;
-	}
-	for (int i = 0; i < count; i++) {
-		samples[i] = (int32_t)(((int64_t)samples[i] * gain) >> 10);
-	}
-}
 static bool stop_thread = false;
 
 static double seek_target_secs = -1.0;
@@ -676,6 +623,11 @@ typedef struct {
 static int decoder_fill(void *user, short *dst, int frames) {
 	decoder_fill_t *ctx = user;
 	return (int)decoder_read_pcm_frames_s16(ctx->dec, (uint64_t)frames, dst);
+}
+
+static int decoder_fill_s32(void *user, int32_t *dst, int frames) {
+	decoder_fill_t *ctx = user;
+	return (int)decoder_read_pcm_frames_s32(ctx->dec, (uint64_t)frames, dst);
 }
 static double progress_total_secs = 0.0;
 
@@ -817,13 +769,29 @@ static int parse_wav(const char *filepath, wav_info_t *info, FILE **file_out) {
 static void wav_convert(const wav_info_t *info, const unsigned char *in, void *out, size_t frames) {
 	size_t n = frames * (size_t)info->channels;
 	switch (info->sample) {
-	case WAV_PCM_U8: {
-		int16_t *o = out;
-		for (size_t i = 0; i < n; i++) {
-			o[i] = (int16_t)(((int)in[i] - 128) * 256);
+	case WAV_PCM_U8:
+		if (info->out_bits == 32) {
+			int32_t *o = out;
+			for (size_t i = 0; i < n; i++) {
+				o[i] = ((int32_t)in[i] - 128) * 16777216;
+			}
+		} else {
+			int16_t *o = out;
+			for (size_t i = 0; i < n; i++) {
+				o[i] = (int16_t)(((int)in[i] - 128) * 256);
+			}
 		}
 		break;
-	}
+	case WAV_PCM_S16:
+		// Only reached for a 32-bit output (wav_needs_conversion): the samples
+		// left-justified, the way a 16-bit FLAC reaches the S32 path.
+		if (info->out_bits == 32) {
+			int32_t *o = out;
+			for (size_t i = 0; i < n; i++, in += 2) {
+				o[i] = (int32_t)(int16_t)((uint16_t)in[0] | (uint16_t)in[1] << 8) * 65536;
+			}
+		}
+		break;
 	case WAV_PCM_S24: {
 		// Left-justified, as a 24-bit FLAC arrives: the low byte is zero.
 		int32_t *o = out;
@@ -851,14 +819,13 @@ static void wav_convert(const wav_info_t *info, const unsigned char *in, void *o
 		}
 		break;
 	}
-	case WAV_PCM_S16:
 	case WAV_PCM_S32:
 		break;
 	}
 }
 
 static bool wav_needs_conversion(const wav_info_t *info) {
-	return info->sample != WAV_PCM_S16 && info->sample != WAV_PCM_S32;
+	return !(info->sample == WAV_PCM_S16 && info->out_bits == 16) && info->sample != WAV_PCM_S32;
 }
 
 // When non-zero, the next open_pcm_device() sizes the buffer to this many
@@ -2969,6 +2936,7 @@ static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t 
 // Play routine for uncompressed WAV files: PCM data is streamed straight from
 // the file, no decode step needed.
 static void play_decoded_file(const char *filepath, decode_format_t format);
+static bool output_takes_rate(int rate);
 
 // What a seek does to the queued audio.
 //
@@ -2987,6 +2955,42 @@ static void seek_flush(snd_pcm_t *pcm, bool already_dropped) {
 	dac_ramp_before_cut(pcm);
 	snd_pcm_drop(pcm);
 	snd_pcm_prepare(pcm);
+}
+
+// The floats of an MP3 or Vorbis chunk before the chain makes samples of them
+// (decoder_read_pcm_frames_f32). Playback thread only; grown, never shrunk.
+static float *float_scratch(size_t samples) {
+	static float *data;
+	static size_t capacity;
+	if (samples > capacity) {
+		float *grown = realloc(data, samples * sizeof(float));
+		if (!grown) {
+			return NULL; // the S32 read, then, as before
+		}
+		data = grown;
+		capacity = samples;
+	}
+	return data;
+}
+
+// What a decoded block asks of the chain: its rate and channels, the track's
+// ReplayGain, and the fade's gain at its first frame and past its last. The
+// position is in the track's own frames (`bytes_played` counts `frame_bytes`
+// per source frame, and `input_frames` is what this block consumed of it, which
+// the stretcher and the decimator make different from what it holds).
+static dsp_block_t decoded_block(int rate, int channels, uint64_t total_frames, int sample_rate, int64_t bytes_played,
+								 uint64_t input_frames, int frame_bytes) {
+	double total_secs = (double)total_frames / sample_rate;
+	double from = (double)(bytes_played / frame_bytes) / sample_rate;
+	double to = from + (double)input_frames / sample_rate;
+	dsp_block_t fx = {
+		.rate = rate,
+		.channels = channels,
+		.replaygain = true,
+		.fade_from = dsp_fade_gain(from, total_secs),
+		.fade_to = dsp_fade_gain(to, total_secs),
+	};
+	return fx;
 }
 
 static void play_wav_file(const char *filepath) {
@@ -3008,6 +3012,27 @@ static void play_wav_file(const char *filepath) {
 		return;
 	}
 
+	// A 16-bit file the effects will change goes out at 32 bits, as the decoded
+	// path does: the effects' result has more than 16 bits in it.
+	if (info.out_bits == 16 && dsp_output_bits(16, true) == 32) {
+		info.out_bits = 32;
+	}
+	// More than two channels: read as the file has them, converted, then folded
+	// into stereo in place (downmix.h, A12). `ch` is what the output is opened
+	// for; info.channels stays the file's, which is what the conversion reads.
+	int ch = downmix_needed(info.channels) ? 2 : info.channels;
+	if (ch != info.channels) {
+		info.out_bits = 32;
+	}
+
+	// A rate the output does not take: the decoded path has the converter
+	// (A11), and libsndfile reads the file for it.
+	if (!output_takes_rate(info.sample_rate) && sndfile_available()) {
+		fclose(f);
+		play_decoded_file(filepath, DECODE_FORMAT_SNDFILE);
+		return;
+	}
+
 	// Progress, seeks and pauses count bytes of the file, not of what reaches the device.
 	double bytes_per_sec = (double)info.sample_rate * info.src_frame_bytes;
 	int src_frame_bytes = info.src_frame_bytes;
@@ -3016,7 +3041,7 @@ static void play_wav_file(const char *filepath) {
 	progress_current_secs = opening_position();
 	progress_floor_secs = -1.0;
 	stream_sample_rate = info.sample_rate;
-	stream_channels = info.channels;
+	stream_channels = info.channels; // what the file has, for the screen
 	stream_bits = info.bits_per_sample;
 	stream_dsd_multiple = 0;
 	stream_lossy = false;
@@ -3030,12 +3055,12 @@ static void play_wav_file(const char *filepath) {
 	// The previous track's PCM when it stayed open and suits this one, as on
 	// the decoded path.
 	snd_pcm_uframes_t period_size;
-	snd_pcm_t *pcm_handle = gapless_take(info.channels, info.sample_rate, info.out_bits, &period_size);
+	snd_pcm_t *pcm_handle = gapless_take(ch, info.sample_rate, info.out_bits, &period_size);
 	playback_follow(pcm_handle);
 	if (pcm_handle) {
 		pcm_device_open = true;
 	} else {
-		pcm_handle = open_pcm_device(info.channels, info.sample_rate, info.out_bits, &period_size);
+		pcm_handle = open_pcm_device(ch, info.sample_rate, info.out_bits, &period_size);
 	}
 	if (!pcm_handle) {
 		fclose(f);
@@ -3052,9 +3077,10 @@ static void play_wav_file(const char *filepath) {
 	health_t health;
 	health_start(&health);
 
-	int frame_bytes = info.channels * (info.out_bits / 8);
+	// A chunk as converted, before a downmix narrows it in place.
+	size_t read_frame_bytes = (size_t)info.channels * (size_t)(info.out_bits / 8);
 	long paused_at_ms = 0; // when the current pause began (device power-down clock)
-	char *buffer = malloc(period_size * frame_bytes);
+	char *buffer = malloc(period_size * read_frame_bytes);
 	// What is read from the file, when it is not already what the device takes.
 	unsigned char *raw = NULL;
 	if (buffer && wav_needs_conversion(&info)) {
@@ -3242,7 +3268,7 @@ static void play_wav_file(const char *filepath) {
 					// again. The file is already positioned where the sound
 					// stopped, so nothing else has to move.
 					snd_pcm_uframes_t new_period = period_size;
-					pcm_handle = open_pcm_device(info.channels, info.sample_rate, info.out_bits, &new_period);
+					pcm_handle = open_pcm_device(ch, info.sample_rate, info.out_bits, &new_period);
 					if (!pcm_handle) {
 						fprintf(stderr, "Audio: cannot reopen the device after a pause\n");
 						audio_command = AUDIO_CMD_STOP;
@@ -3251,7 +3277,7 @@ static void play_wav_file(const char *filepath) {
 						break;
 					}
 					if (new_period > period_size) {
-						char *bigger = realloc(buffer, new_period * frame_bytes);
+						char *bigger = realloc(buffer, new_period * read_frame_bytes);
 						if (bigger) {
 							buffer = bigger;
 						}
@@ -3295,7 +3321,7 @@ static void play_wav_file(const char *filepath) {
 			int now_route = alsa_output_key();
 			if (now_route != track_route) {
 				track_route = now_route;
-				if (!pcm_reroute(&pcm_handle, info.channels, info.sample_rate, info.out_bits,
+				if (!pcm_reroute(&pcm_handle, ch, info.sample_rate, info.out_bits,
 								 &period_size)) {
 					fprintf(stderr, "Audio: reroute failed\n");
 					pthread_mutex_lock(&audio_mutex);
@@ -3324,26 +3350,25 @@ static void play_wav_file(const char *filepath) {
 			if (raw) {
 				wav_convert(&info, raw, buffer, (size_t)frames_read);
 			}
+			if (ch != info.channels) {
+				downmix_s32((int32_t *)buffer, frames_read, info.channels);
+			}
 			health_lap(&health, STAGE_READ);
+			// The effects and the fade, from this block's place in the file.
+			double total_secs = (double)info.data_size / bytes_per_sec;
+			dsp_block_t fx = {
+				.rate = info.sample_rate,
+				.channels = ch,
+				.replaygain = true,
+				.fade_from = dsp_fade_gain((double)bytes_played / bytes_per_sec, total_secs),
+				.fade_to = dsp_fade_gain((double)(bytes_played + (int64_t)read_bytes) / bytes_per_sec, total_secs),
+			};
 			if (info.out_bits == 16) {
-				replaygain_process((short *)buffer, frames_read, info.channels);
-				eq_process((short *)buffer, frames_read, info.channels, info.sample_rate);
-				// Soundfield last, on the finished stereo pair -- the stock
-				// module sits at the end of the chain too, taking whatever the
-				// tone shaping left it and widening that.
-				soundfield_process((short *)buffer, frames_read, info.channels);
-				crossfeed_process((short *)buffer, frames_read, info.channels, info.sample_rate);
-				mono_process((short *)buffer, frames_read, info.channels);
-				balance_process((short *)buffer, frames_read, info.channels);
-				levelmeter_feed_s16((short *)buffer, frames_read, info.channels, info.sample_rate);
+				dsp_process_s16((int16_t *)buffer, frames_read, &fx);
+				levelmeter_feed_s16((short *)buffer, frames_read, ch, info.sample_rate);
 			} else {
-				replaygain_process_s32((int32_t *)buffer, frames_read, info.channels);
-				eq_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
-				soundfield_process_s32((int32_t *)buffer, frames_read, info.channels);
-				crossfeed_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
-				mono_process_s32((int32_t *)buffer, frames_read, info.channels);
-				balance_process_s32((int32_t *)buffer, frames_read, info.channels);
-				levelmeter_feed_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
+				dsp_process_s32((int32_t *)buffer, frames_read, &fx);
+				levelmeter_feed_s32((int32_t *)buffer, frames_read, ch, info.sample_rate);
 			}
 		}
 		if (frames_read <= 0) {
@@ -3382,21 +3407,12 @@ static void play_wav_file(const char *filepath) {
 		}
 
 		snd_pcm_uframes_t frames_to_write = (snd_pcm_uframes_t)frames_read;
-		if (fade_enabled) {
-			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, (double)info.data_size / bytes_per_sec);
-			int samples = (int)frames_to_write * info.channels;
-			if (info.out_bits == 32) {
-				fade_apply_s32((int32_t *)buffer, samples, gain);
-			} else {
-				fade_apply_s16((short *)buffer, samples, gain);
-			}
-		}
 
 		// The volume, when it is this side of the cable and not in a register:
 		// a device on the USB-C port with no control of its own. A no-op, one
 		// comparison deep, on every other route.
 		if (swvolume_active()) {
-			int samples = (int)frames_to_write * info.channels;
+			int samples = (int)frames_to_write * ch;
 			if (info.out_bits == 16) {
 				swvolume_apply_s16((short *)buffer, samples);
 			} else {
@@ -3405,7 +3421,7 @@ static void play_wav_file(const char *filepath) {
 		}
 
 		health_lap(&health, STAGE_EFFECTS);
-		snd_pcm_sframes_t written = pcm_write_recover(&pcm_handle, buffer, frames_to_write, info.channels,
+		snd_pcm_sframes_t written = pcm_write_recover(&pcm_handle, buffer, frames_to_write, ch,
 													  info.sample_rate, info.out_bits, &period_size);
 		health_lap(&health, STAGE_WRITE);
 
@@ -3446,7 +3462,7 @@ static void play_wav_file(const char *filepath) {
 					  skip_hold_prepare(pcm_handle, false, is_paused);
 	keep_open = keep_open || kept_empty;
 	if (keep_open) {
-		gapless_hold(pcm_handle, info.channels, info.sample_rate, info.out_bits, period_size, kept_empty);
+		gapless_hold(pcm_handle, ch, info.sample_rate, info.out_bits, period_size, kept_empty);
 		pcm_handle = NULL;
 	}
 
@@ -3498,6 +3514,34 @@ static void play_wav_file(const char *filepath) {
 // only mean more of them.
 #define DECIMATED_TURN_MS 24
 
+// The output buffer of the player's own rate converter (resample.h).
+// Playback thread only; grown, never shrunk.
+// Track frames a read takes, for `period` frames a write at `out_rate`: the
+// decimator takes `decim` per frame it gives, the converter `stage_rate /
+// out_rate`.
+static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate, int decim);
+static snd_pcm_uframes_t source_chunk(snd_pcm_uframes_t period, int out_rate, int decim, int stage_rate) {
+	snd_pcm_uframes_t chunk = decimated_chunk(period, out_rate, decim);
+	if (stage_rate != out_rate) {
+		chunk = (snd_pcm_uframes_t)((uint64_t)chunk * (uint64_t)stage_rate / (uint64_t)out_rate);
+	}
+	return chunk ? chunk : 1;
+}
+
+static int32_t *resample_scratch(size_t samples) {
+	static int32_t *data;
+	static size_t capacity;
+	if (samples > capacity) {
+		int32_t *grown = realloc(data, samples * sizeof(int32_t));
+		if (!grown) {
+			return NULL;
+		}
+		data = grown;
+		capacity = samples;
+	}
+	return data;
+}
+
 static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate, int decim) {
 	snd_pcm_uframes_t chunk = chunk_for(period, out_rate);
 	if (decim > 1) {
@@ -3507,6 +3551,121 @@ static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate,
 		}
 	}
 	return chunk * (snd_pcm_uframes_t)decim;
+}
+
+// ---------------------------------------------------------------------------
+// The rates the output takes as they are (A11)
+//
+// The card is opened through alsa's plug, which takes any rate and converts
+// whatever the hardware does not do with a straight line between samples --
+// silently: the log said "asked for 22050, got 22050". The Blaze's own DAC
+// takes 8, 16, 32, 44.1, 48 kHz and their doubles up to 768, not 11.025, 22.05
+// or 64 kHz (measured over ADB, 29 Nov 2026), and audiobooks and podcasts at
+// 22.05 kHz are common. A USB DAC may take far fewer.
+//
+// So the output is asked once which of the usual rates it takes, with the
+// resampling switched off, and a track at any other rate is converted by the
+// player (resample.h) to the nearest one it does: its own doubled while that
+// stays in the family (22.05 to 44.1, 24 to 48), or else the closest. Bluetooth
+// is A5's (bluetooth_converts). A device busy when asked is asked again at the
+// next track; until then the plug converts, as before.
+// ---------------------------------------------------------------------------
+
+static const int KNOWN_RATES[] = {8000,  11025, 12000,	16000,	22050,	24000,	32000,	44100,	48000,
+								  64000, 88200, 96000,	176400, 192000, 352800, 384000, 705600, 768000};
+#define KNOWN_RATE_COUNT ((int)(sizeof(KNOWN_RATES) / sizeof(KNOWN_RATES[0])))
+
+static char rates_device[sizeof(output_pcm)]; // the output the mask is for
+static unsigned rates_mask;					  // bit i: KNOWN_RATES[i] taken as it is
+static bool rates_known;
+
+static int known_rate_index(int rate) {
+	for (int i = 0; i < KNOWN_RATE_COUNT; i++) {
+		if (KNOWN_RATES[i] == rate) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void probe_output_rates(const char *device) {
+	if (rates_known && strcmp(device, rates_device) == 0) {
+		return;
+	}
+	snd_pcm_t *pcm = NULL;
+	if (snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK | SND_PCM_NO_AUTO_RESAMPLE) < 0) {
+		return; // busy, most likely: asked again at the next track
+	}
+	snd_pcm_hw_params_t *hw;
+	snd_pcm_hw_params_alloca(&hw);
+	unsigned mask = 0;
+	char list[256] = "";
+	if (snd_pcm_hw_params_any(pcm, hw) >= 0) {
+		for (int i = 0; i < KNOWN_RATE_COUNT; i++) {
+			if (snd_pcm_hw_params_test_rate(pcm, hw, (unsigned)KNOWN_RATES[i], 0) == 0) {
+				mask |= 1u << i;
+				size_t at = strlen(list);
+				snprintf(list + at, sizeof(list) - at, " %d", KNOWN_RATES[i]);
+			}
+		}
+	}
+	snd_pcm_close(pcm);
+	if (!mask) {
+		return; // a device that answers nothing: leave it to the plug
+	}
+	rates_mask = mask;
+	rates_known = true;
+	snprintf(rates_device, sizeof(rates_device), "%s", device);
+	fprintf(stderr, "audio: '%s' takes%s Hz as they are\n", device, list);
+}
+
+// Whether the output plays `rate` without anything converting it.
+static bool output_takes_rate(int rate) {
+	if (output_is_bluetooth()) {
+		return true; // bluetooth_converts() has it
+	}
+	char device[sizeof(output_pcm)];
+	audio_get_output_device(device, sizeof(device));
+	probe_output_rates(device);
+	int i = known_rate_index(rate);
+	if (!rates_known || strcmp(device, rates_device) != 0 || i < 0) {
+		return true; // not known: as before
+	}
+	return (rates_mask >> i) & 1u;
+}
+
+// The rate to convert `rate` to: doubled while the output does not take it
+// and it stays under 768 kHz, else the taken rate closest in ratio. 0 if none.
+static int output_rate_for(int rate) {
+	for (int r = rate * 2; r <= 768000; r *= 2) {
+		int i = known_rate_index(r);
+		if (i >= 0 && ((rates_mask >> i) & 1u)) {
+			return r;
+		}
+	}
+	int best = 0;
+	double best_dist = 1e9;
+	for (int i = 0; i < KNOWN_RATE_COUNT; i++) {
+		if ((rates_mask >> i) & 1u) {
+			double d = fabs(log((double)KNOWN_RATES[i] / rate));
+			if (d < best_dist) {
+				best_dist = d;
+				best = KNOWN_RATES[i];
+			}
+		}
+	}
+	return best;
+}
+
+// Whether a stream at `rate` would have to be converted for the headphones:
+// Bluetooth out, their rate known and another one, and the setting that asks
+// them to follow the track off (see open_bluetooth_at_rate).
+static bool bluetooth_converts(int rate) {
+	if (!output_is_bluetooth() || config_get_int("bluetooth", "follow_track_rate", 0)) {
+		return false;
+	}
+	unsigned sink = bluetooth_sink_rate();
+	return sink > 0 && sink != (unsigned)rate;
 }
 
 static int bluetooth_decimation(int sample_rate, int channels, int out_bits, bool passthrough) {
@@ -3641,7 +3800,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					   (usbaudio_active() && usb_native_format == SND_PCM_FORMAT_UNKNOWN && usbaudio_dsd_as_pcm())) &&
 					  decoder_dsd_to_pcm(dec);
 
-	int channels = decoder_channels(dec);
+	// What the decoder hands over, and what the output is opened for: a file
+	// with more than two channels is folded into stereo here, as it is read
+	// (downmix.h, A12), and everything after the read sees two.
+	int src_channels = decoder_channels(dec);
+	int channels = downmix_needed(src_channels) ? 2 : src_channels;
 	int sample_rate = decoder_sample_rate(dec);
 	uint64_t total_frames = decoder_total_pcm_frames(dec);
 	int source_bits = decoder_source_bits(dec);
@@ -3649,7 +3812,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// New track, clean start: the crossfeed delay line still holds half a
 	// millisecond of the previous one, which would be audible over a quiet
 	// opening.
-	crossfeed_reset();
+	dsp_reset();
 
 	// DoP: the frames are DSD bits with a marker byte the DAC watches for, not
 	// audio. Nothing in the chain may touch them -- see decoder_passthrough().
@@ -3662,9 +3825,27 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// except on the USB-C port, where the volume is taken off the samples
 	// (swvolume.c): 50-60 dB off a 16-bit word leaves a handful of bits and
 	// audible distortion at low volume, so the port gets S32 there too.
-	// shortcut: not while stretched (the stretcher is 16-bit only); a speed
-	// change in mid-track on the port applies from the next track.
-	int out_bits = (source_bits > 16 || (usbaudio_active() && playback_speed == 1.0)) ? 32 : 16;
+	//
+	// And a 16-bit track the effects or ReplayGain will change goes out at 32
+	// bits too: what they make of it has more than 16 bits in it, and taking
+	// it back to 16 throws the difference away as noise. An effect switched on
+	// in mid-track applies from the next one; until then the 16-bit exit is
+	// dithered (dsp.h). The stretcher works at either depth (A18), so the
+	// speed has no say in this any more.
+	int out_bits = source_bits > 16 ? 32 : 16;
+	if (usbaudio_active() || dsp_output_bits(source_bits, true) == 32) {
+		out_bits = 32;
+	}
+	// A downmix has more than 16 bits in it too, and the stretcher is stereo
+	// at most: multichannel plays at 32 bits and at normal speed.
+	if (downmix_needed(src_channels)) {
+		out_bits = 32;
+	}
+	// Headphones at another rate than the track, or an output that does not
+	// take it at all: the player converts (A5, A11, below), in S32.
+	if (!passthrough && (bluetooth_converts(sample_rate) || !output_takes_rate(sample_rate))) {
+		out_bits = 32;
+	}
 	if (usb_native_format != SND_PCM_FORMAT_UNKNOWN) {
 		out_bits = 32; // four bytes of DSD a channel a frame, whatever the speed
 	}
@@ -3687,13 +3868,44 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		fprintf(stderr, "audio: the %d Hz track is decimated by %d to %d Hz before the effects, for the headphones\n",
 				sample_rate, decim_factor, out_rate);
 	}
+	// Then to the headphones' own rate, when it is still not theirs: by the
+	// player's converter (resample.h, A5) rather than by the plug in front of
+	// bluealsa, which draws a straight line between samples (its images reach
+	// -20 dBFS on a 19 kHz tone). The PCM opens at their rate, so the plug has
+	// nothing left to convert. Before the effects, like the decimator: the
+	// chain runs at the rate that is heard.
+	resampler_t *converter = NULL;
+	int stage_rate = out_rate; // what the decimator hands on, which is what the converter takes
+	if (!passthrough && out_bits == 32 && channels <= 2 && bluetooth_converts(out_rate)) {
+		int sink = (int)bluetooth_sink_rate();
+		converter = resample_open(channels, out_rate, sink);
+		if (converter) {
+			fprintf(stderr, "audio: %d Hz converted to the headphones' %d Hz before the effects (%d taps, %d phases)\n",
+					out_rate, sink, resample_taps(converter), resample_phases(converter));
+			out_rate = sink;
+		} else {
+			fprintf(stderr, "audio: no converter for %d -> %d Hz; alsa's plug converts\n", out_rate, sink);
+		}
+	} else if (!passthrough && out_bits == 32 && channels <= 2 && !output_takes_rate(out_rate)) {
+		// And to a rate the output takes as it is (A11).
+		int target = output_rate_for(out_rate);
+		converter = target ? resample_open(channels, out_rate, target) : NULL;
+		if (converter) {
+			fprintf(stderr, "audio: the output does not take %d Hz; converted to %d Hz (%d taps, %d phases)\n",
+					out_rate, target, resample_taps(converter), resample_phases(converter));
+			out_rate = target;
+		} else {
+			fprintf(stderr, "audio: the output does not take %d Hz and nothing here converts it; alsa's plug does\n",
+					out_rate);
+		}
+	}
 
 	pthread_mutex_lock(&audio_mutex);
 	progress_total_secs = (double)total_frames / sample_rate;
 	progress_current_secs = opening_position();
 	progress_floor_secs = -1.0;
 	stream_sample_rate = sample_rate;
-	stream_channels = channels;
+	stream_channels = src_channels; // what the file has, for the screen
 	stream_bits = source_bits;
 	stream_dsd_multiple = dsd_multiple;
 	stream_bitrate_kbps = decoder_bitrate_kbps(dec);
@@ -3759,9 +3971,12 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// DSD, it is noise.
 		fprintf(stderr, "Audio: S32 open failed, falling back to 16-bit\n");
 		out_bits = 16;
-		// The decimator is S32 only.
+		// The decimator and the converter are S32 only.
 		decim_factor = 1;
+		resample_close(converter);
+		converter = NULL;
 		out_rate = sample_rate;
+		stage_rate = out_rate;
 		pcm_handle = open_pcm_device(channels, sample_rate, out_bits, &period_size);
 	}
 	if (!pcm_handle && passthrough) {
@@ -3791,8 +4006,17 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	int frame_bytes = channels * (out_bits / 8);
 	long paused_at_ms = 0; // when the current pause began (device power-down clock)
 	// In the track's frames: one chunk decimated is one chunk at the device.
-	snd_pcm_uframes_t chunk_frames = decimated_chunk(period_size, out_rate, decim_factor);
-	void *buffer = malloc(chunk_frames * frame_bytes);
+	snd_pcm_uframes_t chunk_frames = source_chunk(period_size, out_rate, decim_factor, stage_rate);
+	// Big enough for a chunk as read, before a downmix narrows it in place.
+	size_t read_frame_bytes = (size_t)src_channels * (size_t)(out_bits / 8);
+	// ...and for what the converter makes of one, which going up is more.
+	if (converter) {
+		size_t made = (size_t)resample_max_out(converter, (int)(chunk_frames / (snd_pcm_uframes_t)decim_factor));
+		if (made > chunk_frames) {
+			read_frame_bytes = read_frame_bytes * made / chunk_frames + read_frame_bytes;
+		}
+	}
+	void *buffer = malloc(chunk_frames * read_frame_bytes);
 	if (!buffer) {
 		fprintf(stderr, "Audio: Out of memory for period buffer\n");
 		snd_pcm_close(pcm_handle);
@@ -3828,11 +4052,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	int route_check = 0;
 	int track_route = alsa_output_key(); // the output auto_set_output just applied
 
-	// The time stretcher. Only on the 16-bit path: what it is for is
-	// audiobooks, which are AAC and so always 16-bit, and a hi-res FLAC has no
-	// business being played at 1.5x. NULL simply means the feature is not
-	// available and playback runs at 1.0.
-	speed_t *stretch = (out_bits == 16) ? speed_open(channels, sample_rate) : NULL;
+	// The time stretcher, at either depth (A18: up to 1.3.0.7 only the 16-bit
+	// path had it, and a hi-res track ignored the speed). Not for DoP, whose
+	// frames are not audio, nor for multichannel, read wider than it plays.
+	// NULL simply means the feature is not available and playback runs at 1.0.
+	speed_t *stretch = (!passthrough && !downmix_needed(src_channels)) ? speed_open(channels, sample_rate) : NULL;
 	decoder_fill_t fill_ctx = {dec};
 	health_t health;
 	health_start(&health);
@@ -3929,10 +4153,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// Same for the crossfeed delay line: it holds half a millisecond of
 			// the point just left, which without this is heard crossing from
 			// one ear to the other.
-			crossfeed_reset();
+			dsp_reset();
 			if (decim_factor > 1) {
 				decimate_reset(&decim);
 			}
+			resample_reset(converter);
 
 			// And the starvation flag recorded before the seek: it belonged to
 			// the old position (growfile_seek already clears it; this is the
@@ -3963,6 +4188,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 			if (entering) {
 				int64_t rewind_bytes = pause_stop_stream(pcm_handle, frame_bytes) * decim_factor;
+				if (converter) {
+					rewind_bytes = rewind_bytes * stage_rate / out_rate / frame_bytes * frame_bytes;
+				}
 				if (rewind_bytes > 0) {
 					// The frames still queued were never heard: put the decoder
 					// back over them so resuming carries on from where the
@@ -3974,6 +4202,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						if (decim_factor > 1) {
 							decimate_reset(&decim);
 						}
+						resample_reset(converter);
 						bytes_played = (int64_t)(resume_frame * frame_bytes);
 						pthread_mutex_lock(&audio_mutex);
 						progress_floor_secs = progress_current_secs; // the bar stays put
@@ -4059,9 +4288,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						pthread_mutex_unlock(&audio_mutex);
 						break;
 					}
-					snd_pcm_uframes_t new_chunk = decimated_chunk(new_period, out_rate, decim_factor);
+					snd_pcm_uframes_t new_chunk = source_chunk(new_period, out_rate, decim_factor, stage_rate);
 					if (new_chunk > chunk_frames) {
-						void *bigger = realloc(buffer, new_chunk * frame_bytes);
+						void *bigger = realloc(buffer, new_chunk * read_frame_bytes);
 						if (!bigger) {
 							snd_pcm_close(pcm_handle);
 							pcm_handle = NULL;
@@ -4131,8 +4360,35 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		playback_follow(pcm_handle);
 		health_mark(&health);
 		if (out_bits == 32) {
-			frames_read = decoder_read_pcm_frames_s32(dec, chunk_frames, (int32_t *)buffer);
-			input_frames = frames_read;
+			pthread_mutex_lock(&audio_mutex);
+			double want_speed = playback_speed;
+			pthread_mutex_unlock(&audio_mutex);
+			// Through the stretcher while the speed is not 1.0, and until it has
+			// handed back what it held after the speed came back to 1.0.
+			bool stretching = stretch && (want_speed != 1.0 || speed_holding(stretch));
+			// MP3 and Vorbis as floats, peaks over full scale and all, for the
+			// chain to bring down before anything clips them (A6). Not through
+			// the decimator, which takes S32 -- and never needed for them: they
+			// stop at 48 kHz. Not while stretched either: the stretcher is S32.
+			float *floats = !stretching && decoder_has_float(dec) && !passthrough && decim_factor == 1 && !converter
+								? float_scratch((size_t)chunk_frames * (size_t)src_channels)
+								: NULL;
+			if (stretching) {
+				speed_set_factor(stretch, want_speed);
+				frames_read = (uint64_t)speed_pull_s32(stretch, (int32_t *)buffer, (int)chunk_frames, decoder_fill_s32,
+													   &fill_ctx, &input_frames);
+			} else if (floats) {
+				frames_read = decoder_read_pcm_frames_f32(dec, chunk_frames, floats);
+				downmix_f32(floats, (int)frames_read, src_channels);
+			} else {
+				frames_read = decoder_read_pcm_frames_s32(dec, chunk_frames, (int32_t *)buffer);
+				if (!passthrough) {
+					downmix_s32((int32_t *)buffer, (int)frames_read, src_channels);
+				}
+			}
+			if (!stretching) {
+				input_frames = frames_read;
+			}
 			health_lap(&health, STAGE_READ);
 			if (frames_read != 0 && decim_factor > 1) {
 				frames_read = (uint64_t)decimate_s32(&decim, (int32_t *)buffer, (int)frames_read);
@@ -4143,19 +4399,27 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					continue;
 				}
 			}
+			if (frames_read != 0 && converter) {
+				int32_t *made = resample_scratch(
+					(size_t)resample_max_out(converter, (int)frames_read) * (size_t)channels);
+				if (made) {
+					frames_read = (uint64_t)resample_s32(converter, (int32_t *)buffer, (int)frames_read, made);
+					memcpy(buffer, made, (size_t)frames_read * (size_t)frame_bytes);
+				}
+				if (frames_read == 0) {
+					bytes_played += (int64_t)input_frames * frame_bytes;
+					continue;
+				}
+			}
 			if (frames_read != 0 && !passthrough) {
-				// ReplayGain first: it is a correction to the source level, so
-				// everything after it works on the level the listener will
-				// actually hear.
-				replaygain_process_s32((int32_t *)buffer, (int)frames_read, channels);
-				eq_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
-				soundfield_process_s32((int32_t *)buffer, (int)frames_read, channels);
-				// Crossfeed after soundfield and before balance: one widens the
-				// image, this pulls it back inside the head, and balance stays
-				// the last word on what reaches each ear.
-				crossfeed_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
-				mono_process_s32((int32_t *)buffer, (int)frames_read, channels);
-				balance_process_s32((int32_t *)buffer, (int)frames_read, channels);
+				// ReplayGain first, the effects, then the fade -- dsp.h has the order.
+				dsp_block_t fx = decoded_block(out_rate, channels, total_frames, sample_rate, bytes_played,
+											   input_frames, frame_bytes);
+				if (floats) {
+					dsp_process_f32_to_s32(floats, (int32_t *)buffer, (int)frames_read, &fx);
+				} else {
+					dsp_process_s32((int32_t *)buffer, (int)frames_read, &fx);
+				}
 				levelmeter_feed_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
 			}
 		} else {
@@ -4169,22 +4433,14 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 												   &input_frames);
 			} else {
 				frames_read = decoder_read_pcm_frames_s16(dec, chunk_frames, (short *)buffer);
+				downmix_s16((int16_t *)buffer, (int)frames_read, src_channels);
 				input_frames = frames_read;
 			}
 			health_lap(&health, STAGE_READ);
 			if (frames_read != 0) {
-				replaygain_process((short *)buffer, (int)frames_read, channels);
-				// The graphic EQ, in place on the decoded block. A no-op when off.
-				eq_process((short *)buffer, (int)frames_read, channels, sample_rate);
-				// ...then the stereo width, at the end of the chain.
-				soundfield_process((short *)buffer, (int)frames_read, channels);
-				// Crossfeed right after: what soundfield widened, this pulls
-				// back inside the head.
-				crossfeed_process((short *)buffer, (int)frames_read, channels, sample_rate);
-				// Last in the chain, after everything that could have changed
-				// the level: the balance is about what reaches each ear.
-				mono_process((short *)buffer, (int)frames_read, channels);
-				balance_process((short *)buffer, (int)frames_read, channels);
+				dsp_block_t fx = decoded_block(sample_rate, channels, total_frames, sample_rate, bytes_played,
+											   input_frames, frame_bytes);
+				dsp_process_s16((int16_t *)buffer, (int)frames_read, &fx);
 				levelmeter_feed_s16((short *)buffer, (int)frames_read, channels, sample_rate);
 			}
 		}
@@ -4200,7 +4456,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// Either way, do not trickle onwards: stop and refill, like any
 		// streaming app. (What the read already produced is still played below:
 		// the gap starts after the last good sample.)
-		uint64_t read_count = decim_factor > 1 ? input_frames : frames_read;
+		uint64_t read_count = (decim_factor > 1 || converter) ? input_frames : frames_read;
 		if (decoder_is_growing(dec) && (read_count < chunk_frames || decoder_take_starved(dec))) {
 			rebuffer_after_short_read(dec, sample_rate, (uint64_t)(bytes_played / frame_bytes));
 			if (frames_read == 0) {
@@ -4282,17 +4538,6 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						filepath, (double)reached / sample_rate, (double)declared / sample_rate);
 			}
 			break;
-		}
-
-		// The fade is a gain, so it is one more thing a DoP stream cannot have.
-		if (fade_enabled && !passthrough) {
-			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, (double)total_frames / sample_rate);
-			int samples = (int)frames_read * channels;
-			if (out_bits == 32) {
-				fade_apply_s32((int32_t *)buffer, samples, gain);
-			} else {
-				fade_apply_s16((short *)buffer, samples, gain);
-			}
 		}
 
 		// What is already queued first, at the volume as it is now; then this
@@ -4470,6 +4715,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	requeue_free(&requeue);
 	free(buffer);
 	speed_close(stretch);
+	resample_close(converter);
 	decoder_close(dec);
 }
 
@@ -5274,6 +5520,7 @@ static bool idle_amp_off(long paused_ms) {
 static int external_rate;
 static int external_channels;
 static int external_bits;
+static volatile bool external_fx; // audio_external_effects()
 static int external_buffer_ms;
 static int external_route = -1;			// alsa_output_key() at the open
 static char external_device[160];		// the ALSA name at the open
@@ -5363,6 +5610,7 @@ bool audio_external_begin_latency(int sample_rate, int channels, int bits, int b
 	// has to ask for exactly the same stream. The buffer among them, because
 	// the emulator's short one is the whole of how it keeps time.
 	external_wanted = false;
+	external_fx = false;
 	external_rate = sample_rate;
 	external_channels = channels;
 	external_bits = bits;
@@ -5495,30 +5743,70 @@ static bool external_wait_room(long *last_progress_ms) {
 	return true;
 }
 
-// Under external_lock. The software volume on a copy of the frames, in the
-// format the source opened with: the caller's buffer is const, and may be
-// handed in again. NULL when the copy cannot be grown.
-static s24_scratch_t external_vol;
-static const void *external_scaled(const void *frames, int count) {
+void audio_external_effects(bool on) {
+	if (on && !external_fx) {
+		dsp_reset(); // nothing of an earlier stream in the crossfeed line
+	}
+	external_fx = on;
+}
+
+// Under external_lock. The effects and the software volume, on a copy of the
+// frames in the format the source opened with: the caller's buffer is const,
+// and may be handed in again. The frames as they came when neither applies;
+// NULL when the copy cannot be grown.
+static s24_scratch_t external_copy;
+static const void *external_processed(const void *frames, int count) {
+	dsp_block_t fx = {
+		.rate = external_rate,
+		.channels = external_channels,
+		.replaygain = false,
+		.fade_from = 1.0,
+		.fade_to = 1.0,
+	};
+	bool effects = external_fx && dsp_alters(&fx);
+	// The volume, under the decode loop's rule: a device on the USB-C port
+	// with no control of its own. Without it a receiver plays at full scale.
+	// No DoP check: the USB DAC mode, the one source that sends DSD, has the
+	// port as a gadget, where no USB-C device can be in circuit.
+	bool volume = swvolume_active();
+	if (!effects && !volume) {
+		return frames;
+	}
+
 	size_t samples = (size_t)count * (size_t)external_channels;
-	if (samples > external_vol.capacity) {
+	if (samples > external_copy.capacity) {
 		// Four bytes a sample, which also holds S16 and S24_3LE.
-		int32_t *grown = realloc(external_vol.data, samples * sizeof(int32_t));
+		int32_t *grown = realloc(external_copy.data, samples * sizeof(int32_t));
 		if (!grown) {
 			return NULL;
 		}
-		external_vol.data = grown;
-		external_vol.capacity = samples;
+		external_copy.data = grown;
+		external_copy.capacity = samples;
 	}
-	memcpy(external_vol.data, frames, (size_t)count * (size_t)external_frame_bytes);
+	memcpy(external_copy.data, frames, (size_t)count * (size_t)external_frame_bytes);
 	if (external_bits == 16) {
-		swvolume_apply_s16((short *)external_vol.data, (int)samples);
+		if (effects) {
+			dsp_process_s16((int16_t *)external_copy.data, count, &fx);
+		}
+		if (volume) {
+			swvolume_apply_s16((short *)external_copy.data, (int)samples);
+		}
 	} else if (external_bits == 24) {
-		swvolume_apply_s24_3le((unsigned char *)external_vol.data, (int)samples);
+		if (effects) {
+			dsp_process_s24_3le((unsigned char *)external_copy.data, count, &fx);
+		}
+		if (volume) {
+			swvolume_apply_s24_3le((unsigned char *)external_copy.data, (int)samples);
+		}
 	} else {
-		swvolume_apply_s32(external_vol.data, (int)samples);
+		if (effects) {
+			dsp_process_s32(external_copy.data, count, &fx);
+		}
+		if (volume) {
+			swvolume_apply_s32(external_copy.data, (int)samples);
+		}
 	}
-	return external_vol.data;
+	return external_copy.data;
 }
 
 int audio_external_write(const void *frames, int count) {
@@ -5537,16 +5825,10 @@ int audio_external_write(const void *frames, int count) {
 		return 0;
 	}
 
-	// The volume, under the decode loop's rule: a device on the USB-C port
-	// with no control of its own. Without it a receiver plays at full scale.
-	// No DoP check: the USB DAC mode, the one source that sends DSD, has the
-	// port as a gadget, where no USB-C device can be in circuit.
-	if (swvolume_active()) {
-		frames = external_scaled(frames, count);
-		if (!frames) {
-			pthread_mutex_unlock(&external_lock);
-			return 0; // silence, not the stream at full scale
-		}
+	frames = external_processed(frames, count);
+	if (!frames) {
+		pthread_mutex_unlock(&external_lock);
+		return 0; // silence, not the stream at full scale
 	}
 
 	int written = 0;
@@ -5611,6 +5893,7 @@ void audio_external_end(void) {
 		external_pcm = NULL;
 		pcm_device_open = false;
 		external_yielding = false;
+		external_fx = false;
 		external_route = -1;
 		external_device[0] = '\0';
 		printf("audio: external source finished; device handed back (%u underruns)\n", external_underruns);

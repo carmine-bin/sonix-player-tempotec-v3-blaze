@@ -18,6 +18,7 @@
 // the interface thread at each track change -- a single aligned int, and the
 // worst a torn read could do is apply the previous track's gain to one block.
 static volatile int gain_q15 = 32768;
+static volatile double gain_factor = 1.0; // the same gain, as dsp.c multiplies by it
 static volatile int active;
 static volatile int bypass; // Direct (eq.h): the correction is known and not applied
 static volatile double current_db;
@@ -35,10 +36,43 @@ void replaygain_set_mode(replaygain_mode_t mode) {
 	config_save();
 }
 
+static int clamp_level(int tenths, int min, int max) {
+	if (tenths < min) {
+		tenths = min;
+	}
+	if (tenths > max) {
+		tenths = max;
+	}
+	int step = REPLAYGAIN_LEVEL_STEP;
+	return ((tenths < 0 ? tenths - step / 2 : tenths + step / 2) / step) * step;
+}
+
+int replaygain_preamp_tenths(void) {
+	return clamp_level((int)config_get_int("audio", "replaygain_preamp", 0), REPLAYGAIN_PREAMP_MIN,
+					   REPLAYGAIN_PREAMP_MAX);
+}
+
+void replaygain_set_preamp_tenths(int tenths) {
+	config_set_int("audio", "replaygain_preamp", clamp_level(tenths, REPLAYGAIN_PREAMP_MIN, REPLAYGAIN_PREAMP_MAX));
+	config_save();
+}
+
+int replaygain_untagged_tenths(void) {
+	return clamp_level((int)config_get_int("audio", "replaygain_untagged", 0), REPLAYGAIN_UNTAGGED_MIN,
+					   REPLAYGAIN_UNTAGGED_MAX);
+}
+
+void replaygain_set_untagged_tenths(int tenths) {
+	config_set_int("audio", "replaygain_untagged",
+				   clamp_level(tenths, REPLAYGAIN_UNTAGGED_MIN, REPLAYGAIN_UNTAGGED_MAX));
+	config_save();
+}
+
 void replaygain_load(const song_metadata_t *meta) {
 	replaygain_mode_t mode = replaygain_mode();
 
 	gain_q15 = 32768;
+	gain_factor = 1.0;
 	active = 0;
 	current_db = 0;
 
@@ -70,7 +104,16 @@ void replaygain_load(const song_metadata_t *meta) {
 		db = meta->album_gain_db;
 		peak = meta->album_peak;
 	} else {
-		return; // nothing to go on
+		// No tags: the gain set for untagged files, with no peak to go by
+		// (the chain's soft limiter is the guard then), or nothing at 0 dB.
+		db = replaygain_untagged_tenths() / 10.0;
+		peak = 0.0;
+		if (db == 0.0) {
+			return;
+		}
+	}
+	if (meta->has_track_gain || meta->has_album_gain) {
+		db += replaygain_preamp_tenths() / 10.0;
 	}
 
 	if (db > GAIN_MAX_DB) {
@@ -83,10 +126,13 @@ void replaygain_load(const song_metadata_t *meta) {
 	double factor = pow(10.0, db / 20.0);
 
 	// The peak keeps the correction from clipping: a track measured at 0.95
-	// full scale takes about half a decibel before the loudest sample folds
-	// over, and the fold-over is more audible than the loudness difference.
-	if (peak > 0.0 && factor * peak > 1.0) {
-		factor = 1.0 / peak;
+	// full scale takes a few tenths of a decibel before its loudest sample
+	// reaches the ceiling, and going past it is more audible than the loudness
+	// difference. The ceiling is -0.5 dBFS, where the chain's soft limiter
+	// starts (src/system/dsp/dsp.c), so a corrected track never reaches it.
+	const double ceiling = 0.94406087628592339; // -0.5 dBFS
+	if (peak > 0.0 && factor * peak > ceiling) {
+		factor = ceiling / peak;
 		db = 20.0 * log10(factor);
 	}
 
@@ -99,10 +145,15 @@ void replaygain_load(const song_metadata_t *meta) {
 	}
 
 	gain_q15 = q;
+	gain_factor = factor;
 	current_db = db;
 	active = (q != 32768);
 
-	printf("replaygain: %s %+.2f dB (peak %.4f)\n", mode == REPLAYGAIN_ALBUM ? "album" : "track", db, peak);
+	printf("replaygain: %s %+.2f dB (peak %.4f)\n",
+		   !meta->has_track_gain && !meta->has_album_gain ? "untagged"
+		   : mode == REPLAYGAIN_ALBUM					   ? "album"
+														   : "track",
+		   db, peak);
 }
 
 bool replaygain_active(void) { return active != 0 && !bypass; }
@@ -110,41 +161,9 @@ bool replaygain_active(void) { return active != 0 && !bypass; }
 void replaygain_set_bypass(bool on) { bypass = on ? 1 : 0; }
 double replaygain_current_db(void) { return current_db; }
 
-void replaygain_process(short *frames, int frame_count, int channels) {
-	int g = gain_q15;
-	if (!active || bypass || g == 32768 || frame_count <= 0 || channels <= 0 || !frames) {
-		return;
+double replaygain_gain(void) {
+	if (!active || bypass) {
+		return 1.0;
 	}
-
-	int samples = frame_count * channels;
-	for (int i = 0; i < samples; i++) {
-		// The product can exceed 16 bits when the gain is above unity. The peak
-		// check above makes that rare, not impossible: a tag can lie about its
-		// own peak.
-		int v = (frames[i] * g) >> 15;
-		if (v > 32767) {
-			v = 32767;
-		} else if (v < -32768) {
-			v = -32768;
-		}
-		frames[i] = (short)v;
-	}
-}
-
-void replaygain_process_s32(int32_t *frames, int frame_count, int channels) {
-	int64_t g = gain_q15;
-	if (!active || bypass || g == 32768 || frame_count <= 0 || channels <= 0 || !frames) {
-		return;
-	}
-
-	int samples = frame_count * channels;
-	for (int i = 0; i < samples; i++) {
-		int64_t v = ((int64_t)frames[i] * g) >> 15;
-		if (v > INT32_MAX) {
-			v = INT32_MAX;
-		} else if (v < INT32_MIN) {
-			v = INT32_MIN;
-		}
-		frames[i] = (int32_t)v;
-	}
+	return gain_factor;
 }

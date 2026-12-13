@@ -5,6 +5,10 @@
 
 // See speed.h for what this is and why it is not a resampler.
 //
+// Inside, every sample is 32-bit, left-justified as the S32 path carries it,
+// so the 16-bit and the 32-bit entries share one engine (A18): a 16-bit
+// source arrives shifted up and leaves rounded back down.
+//
 // The window sizes are the ones that work for speech. A forty-millisecond
 // sequence is long enough that the search has something to lock onto and short
 // enough that a stretched syllable does not smear; the eight-millisecond
@@ -35,18 +39,20 @@ struct speed {
 	double factor;
 	double skip_fraction; // the fractional part of the input step, carried over
 
-	short *input;	 // interleaved, `input_frames` valid
+	int32_t *input; // interleaved, `input_frames` valid
 	int input_frames;
 	int input_capacity;
 
-	short *mid; // the tail of what was last written, `overlap` frames
+	int32_t *mid; // the tail of what was last written, `overlap` frames
 
-	short *output; // finished frames waiting to be handed out
+	int32_t *output; // finished frames waiting to be handed out
 	int output_frames;
 	int output_read;
 	int output_capacity;
 
 	bool primed; // `mid` holds something real
+
+	short *narrow; // the 16-bit entry's reads, before they are widened
 };
 
 static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -74,11 +80,12 @@ speed_t *speed_open(int channels, int sample_rate) {
 	s->input_capacity = s->sequence + s->seek + s->sequence;
 	s->output_capacity = s->sequence * 2;
 
-	s->input = calloc((size_t)s->input_capacity * channels, sizeof(short));
-	s->output = calloc((size_t)s->output_capacity * channels, sizeof(short));
-	s->mid = calloc((size_t)s->overlap * channels, sizeof(short));
+	s->input = calloc((size_t)s->input_capacity * channels, sizeof(int32_t));
+	s->output = calloc((size_t)s->output_capacity * channels, sizeof(int32_t));
+	s->mid = calloc((size_t)s->overlap * channels, sizeof(int32_t));
+	s->narrow = calloc((size_t)s->input_capacity * channels, sizeof(short));
 
-	if (!s->input || !s->output || !s->mid) {
+	if (!s->input || !s->output || !s->mid || !s->narrow) {
 		speed_close(s);
 		return NULL;
 	}
@@ -92,6 +99,7 @@ void speed_close(speed_t *s) {
 	free(s->input);
 	free(s->output);
 	free(s->mid);
+	free(s->narrow);
 	free(s);
 }
 
@@ -119,8 +127,10 @@ void speed_reset(speed_t *s) {
 	s->output_read = 0;
 	s->skip_fraction = 0;
 	s->primed = false;
-	memset(s->mid, 0, (size_t)s->overlap * s->channels * sizeof(short));
+	memset(s->mid, 0, (size_t)s->overlap * s->channels * sizeof(int32_t));
 }
+
+bool speed_holding(const speed_t *s) { return s && (s->output_read < s->output_frames || s->input_frames > 0); }
 
 // ---------------------------------------------------------------------------
 // the search
@@ -132,17 +142,20 @@ void speed_reset(speed_t *s) {
 //
 // `step` walks both windows in the same stride: 4 for the coarse pass, 1 for
 // the refinement.
+//
+// On the top 16 bits of each sample: the search lines waveforms up, and 16 bits
+// of them do that as well as 24, at the 16-bit path's old cost exactly.
 static double correlation(const speed_t *s, int offset, int step) {
-	const short *a = s->mid;
-	const short *b = s->input + (size_t)offset * s->channels;
+	const int32_t *a = s->mid;
+	const int32_t *b = s->input + (size_t)offset * s->channels;
 	int taps = s->overlap * s->channels;
 	int stride = step * s->channels;
 
 	long long cross = 0, energy = 0;
 	for (int i = 0; i < taps; i += stride) {
 		for (int c = 0; c < s->channels; c++) {
-			int x = a[i + c];
-			int y = b[i + c];
+			int x = a[i + c] >> 16;
+			int y = b[i + c] >> 16;
 			cross += (long long)x * y;
 			energy += (long long)y * y;
 		}
@@ -203,15 +216,18 @@ static int best_offset(const speed_t *s) {
 	return refined;
 }
 
+// One sample of a linear crossfade, `fade` of 4096 towards `b`, rounded.
+static inline int32_t mix(int32_t a, int32_t b, int fade) {
+	return (int32_t)(((int64_t)a * (4096 - fade) + (int64_t)b * fade + 2048) >> 12);
+}
+
 // Linear crossfade from what was last written into what comes next.
-static void blend(const speed_t *s, short *dst, const short *next) {
+static void blend(const speed_t *s, int32_t *dst, const int32_t *next) {
 	int n = s->overlap;
 	for (int i = 0; i < n; i++) {
 		int fade = (i << 12) / n; // 0 .. 4096
 		for (int c = 0; c < s->channels; c++) {
-			int a = s->mid[i * s->channels + c];
-			int b = next[i * s->channels + c];
-			dst[i * s->channels + c] = (short)((a * (4096 - fade) + b * fade) >> 12);
+			dst[i * s->channels + c] = mix(s->mid[i * s->channels + c], next[i * s->channels + c], fade);
 		}
 	}
 }
@@ -225,8 +241,8 @@ static void blend(const speed_t *s, short *dst, const short *next) {
 static int iterate(speed_t *s) {
 	int offset = best_offset(s);
 
-	short *dst = s->output + (size_t)s->output_frames * s->channels;
-	const short *src = s->input + (size_t)offset * s->channels;
+	int32_t *dst = s->output + (size_t)s->output_frames * s->channels;
+	const int32_t *src = s->input + (size_t)offset * s->channels;
 
 	if (s->primed) {
 		blend(s, dst, src);
@@ -235,21 +251,21 @@ static int iterate(speed_t *s) {
 
 		int straight = s->sequence - 2 * s->overlap;
 		if (straight > 0) {
-			memcpy(dst, src + (size_t)s->overlap * s->channels, (size_t)straight * s->channels * sizeof(short));
+			memcpy(dst, src + (size_t)s->overlap * s->channels, (size_t)straight * s->channels * sizeof(int32_t));
 			s->output_frames += straight;
 		}
 	} else {
 		// The first window has nothing to crossfade with, so it is simply
 		// written out and the machine is primed from its tail.
 		int straight = s->sequence - s->overlap;
-		memcpy(dst, src, (size_t)straight * s->channels * sizeof(short));
+		memcpy(dst, src, (size_t)straight * s->channels * sizeof(int32_t));
 		s->output_frames += straight;
 		s->primed = true;
 	}
 
 	// Keep the tail: it is what the next window has to line up with.
 	memcpy(s->mid, s->input + (size_t)(offset + s->sequence - s->overlap) * s->channels,
-		   (size_t)s->overlap * s->channels * sizeof(short));
+		   (size_t)s->overlap * s->channels * sizeof(int32_t));
 
 	// And step the input along by the factor. The fractional part is carried
 	// rather than rounded away, or 1.5x would drift into 1.49x over an hour.
@@ -263,31 +279,35 @@ static int iterate(speed_t *s) {
 	}
 	if (skip > 0) {
 		memmove(s->input, s->input + (size_t)skip * s->channels,
-				(size_t)(s->input_frames - skip) * s->channels * sizeof(short));
+				(size_t)(s->input_frames - skip) * s->channels * sizeof(int32_t));
 		s->input_frames -= skip;
 	}
 	return skip;
 }
 
-int speed_pull(speed_t *s, short *out, int want, int (*fill)(void *user, short *dst, int frames), void *user,
-			   uint64_t *input_frames) {
-	if (input_frames) {
-		*input_frames = 0;
-	}
-	if (!s || !out || want <= 0 || !fill) {
-		return 0;
-	}
+// Where the engine's input comes from: one of the two entries' fills, and
+// what it was handed.
+typedef struct {
+	speed_t *s;
+	int (*fill16)(void *user, short *dst, int frames);
+	int (*fill32)(void *user, int32_t *dst, int frames);
+	void *user;
+} source_t;
 
-	// At 1.0 there is nothing to do, and doing nothing must also mean no
-	// buffering: an untouched track should not gain a window of latency.
-	if (s->factor > 0.999 && s->factor < 1.001 && s->output_read >= s->output_frames) {
-		int got = fill(user, out, want);
-		if (input_frames) {
-			*input_frames = (uint64_t)(got > 0 ? got : 0);
-		}
-		return got > 0 ? got : 0;
+// Up to `frames` frames into `dst`, 32-bit, from whichever fill it is.
+static int source_read(const source_t *src, int32_t *dst, int frames) {
+	if (src->fill32) {
+		return src->fill32(src->user, dst, frames);
 	}
+	int got = src->fill16(src->user, src->s->narrow, frames);
+	for (int i = 0; i < got * src->s->channels; i++) {
+		dst[i] = (int32_t)src->s->narrow[i] * 65536;
+	}
+	return got;
+}
 
+// The engine: exactly `want` frames into `out` (fewer only at the end).
+static int pull(speed_t *s, int32_t *out, int want, const source_t *src, uint64_t *input_frames) {
 	int written = 0;
 	uint64_t consumed = 0;
 
@@ -300,7 +320,7 @@ int speed_pull(speed_t *s, short *out, int want, int (*fill)(void *user, short *
 				take = available;
 			}
 			memcpy(out + (size_t)written * s->channels, s->output + (size_t)s->output_read * s->channels,
-				   (size_t)take * s->channels * sizeof(short));
+				   (size_t)take * s->channels * sizeof(int32_t));
 			s->output_read += take;
 			written += take;
 			continue;
@@ -309,12 +329,39 @@ int speed_pull(speed_t *s, short *out, int want, int (*fill)(void *user, short *
 		s->output_frames = 0;
 		s->output_read = 0;
 
+		// Back at 1.0 with input still held: it goes out as it is, from where
+		// the stretch left it, before the bypass takes over -- otherwise the
+		// look-ahead (a window and its search room, ~55 ms) would be skipped.
+		if (s->factor > 0.999 && s->factor < 1.001 && s->input_frames > 0) {
+			int take = s->input_frames;
+			if (take > want - written) {
+				take = want - written;
+			}
+			memcpy(out + (size_t)written * s->channels, s->input, (size_t)take * s->channels * sizeof(int32_t));
+			written += take;
+			consumed += (uint64_t)take;
+			memmove(s->input, s->input + (size_t)take * s->channels,
+					(size_t)(s->input_frames - take) * s->channels * sizeof(int32_t));
+			s->input_frames -= take;
+			s->primed = false;
+			continue;
+		}
+		if (s->factor > 0.999 && s->factor < 1.001) {
+			int got = source_read(src, out + (size_t)written * s->channels, want - written);
+			if (got <= 0) {
+				break;
+			}
+			written += got;
+			consumed += (uint64_t)got;
+			continue;
+		}
+
 		// Top the input up to a full window plus its search room.
 		int needed = s->sequence + s->seek;
 		bool eof = false;
 		while (s->input_frames < needed) {
 			int room = s->input_capacity - s->input_frames;
-			int got = fill(user, s->input + (size_t)s->input_frames * s->channels, room);
+			int got = source_read(src, s->input + (size_t)s->input_frames * s->channels, room);
 			if (got <= 0) {
 				eof = true;
 				break;
@@ -333,9 +380,8 @@ int speed_pull(speed_t *s, short *out, int want, int (*fill)(void *user, short *
 					for (int i = 0; i < n; i++) {
 						int fade = (i << 12) / n;
 						for (int c = 0; c < s->channels; c++) {
-							int a = s->mid[i * s->channels + c];
-							int b = s->input[i * s->channels + c];
-							s->input[i * s->channels + c] = (short)((a * (4096 - fade) + b * fade) >> 12);
+							int k = i * s->channels + c;
+							s->input[k] = mix(s->mid[k], s->input[k], fade);
 						}
 					}
 					s->primed = false; // done only once, on the way out
@@ -345,11 +391,11 @@ int speed_pull(speed_t *s, short *out, int want, int (*fill)(void *user, short *
 				if (take > want - written) {
 					take = want - written;
 				}
-				memcpy(out + (size_t)written * s->channels, s->input, (size_t)take * s->channels * sizeof(short));
+				memcpy(out + (size_t)written * s->channels, s->input, (size_t)take * s->channels * sizeof(int32_t));
 				written += take;
 				consumed += (uint64_t)take;
 				memmove(s->input, s->input + (size_t)take * s->channels,
-						(size_t)(s->input_frames - take) * s->channels * sizeof(short));
+						(size_t)(s->input_frames - take) * s->channels * sizeof(int32_t));
 				s->input_frames -= take;
 				continue;
 			}
@@ -359,6 +405,65 @@ int speed_pull(speed_t *s, short *out, int want, int (*fill)(void *user, short *
 		consumed += (uint64_t)iterate(s);
 	}
 
+	if (input_frames) {
+		*input_frames = consumed;
+	}
+	return written;
+}
+
+int speed_pull_s32(speed_t *s, int32_t *out, int want, int (*fill)(void *user, int32_t *dst, int frames), void *user,
+				   uint64_t *input_frames) {
+	if (input_frames) {
+		*input_frames = 0;
+	}
+	if (!s || !out || want <= 0 || !fill) {
+		return 0;
+	}
+	source_t src = {.s = s, .fill32 = fill, .user = user};
+	return pull(s, out, want, &src, input_frames);
+}
+
+int speed_pull(speed_t *s, short *out, int want, int (*fill)(void *user, short *dst, int frames), void *user,
+			   uint64_t *input_frames) {
+	if (input_frames) {
+		*input_frames = 0;
+	}
+	if (!s || !out || want <= 0 || !fill) {
+		return 0;
+	}
+	// At 1.0 with nothing held there is nothing to do, and doing nothing must
+	// also mean no buffering and no widening: the decoder writes straight
+	// into `out`, and an untouched track is bit for bit what it was.
+	if (s->factor > 0.999 && s->factor < 1.001 && !speed_holding(s)) {
+		int got = fill(user, out, want);
+		if (input_frames) {
+			*input_frames = (uint64_t)(got > 0 ? got : 0);
+		}
+		return got > 0 ? got : 0;
+	}
+	// Through the engine in 32 bits, 512 samples at a time on the stack, each
+	// rounded back to 16 bits on the way out.
+	int written = 0;
+	uint64_t consumed = 0;
+	while (written < want) {
+		int32_t chunk[512];
+		int frames = (int)(sizeof(chunk) / sizeof(chunk[0])) / s->channels;
+		if (frames > want - written) {
+			frames = want - written;
+		}
+		source_t src = {.s = s, .fill16 = fill, .user = user};
+		uint64_t took = 0;
+		int got = pull(s, chunk, frames, &src, &took);
+		consumed += took;
+		for (int i = 0; i < got * s->channels; i++) {
+			int64_t v = ((int64_t)chunk[i] + 32768) >> 16; // rounded back to 16 bits
+			out[(size_t)written * s->channels + i] = (short)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+		}
+		written += got;
+		if (got < frames) {
+			break;
+		}
+	}
 	if (input_frames) {
 		*input_frames = consumed;
 	}

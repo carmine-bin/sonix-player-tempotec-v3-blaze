@@ -133,6 +133,20 @@ static bool replaygain_field(song_metadata_t *out, const char *key, const char *
 		out->track_peak = (float)number;
 	} else if (strcmp(key, "REPLAYGAIN_ALBUM_PEAK") == 0) {
 		out->album_peak = (float)number;
+	} else if (strcmp(key, "R128_TRACK_GAIN") == 0 || strcmp(key, "R128_ALBUM_GAIN") == 0) {
+		// Opus (RFC 7845): a whole number of 1/256 dB, against EBU R128's -23
+		// LUFS, on top of the gain in the stream's header, which the decoder
+		// already applies. ReplayGain 2 aims at -18 LUFS, so 5 dB more. A
+		// REPLAYGAIN_* tag in the same file wins, whichever comes first (A8).
+		bool track = key[5] == 'T';
+		double db = number / 256.0 + 5.0;
+		if (track && !out->has_track_gain) {
+			out->track_gain_db = (float)db;
+			out->has_track_gain = true;
+		} else if (!track && !out->has_album_gain) {
+			out->album_gain_db = (float)db;
+			out->has_album_gain = true;
+		}
 	} else {
 		return false;
 	}
@@ -446,7 +460,7 @@ static void apply_vorbis_comment(song_metadata_t *out, const char *comment, size
 		num_buf[n] = '\0';
 		out->year = (int)strtol(num_buf, NULL, 10);
 		return;
-	} else if (strncmp(key, "REPLAYGAIN_", 11) == 0) {
+	} else if (strncmp(key, "REPLAYGAIN_", 11) == 0 || strncmp(key, "R128_", 5) == 0) {
 		replaygain_field(out, key, value, value_len);
 		return;
 	} else if (strcmp(key, "SERIES") == 0 || (strcmp(key, "MOVEMENTNAME") == 0 && !out->series[0])) {

@@ -45,6 +45,7 @@ extern stb_vorbis *stb_vorbis_open_filename(const char *filename, int *error, co
 extern stb_vorbis *stb_vorbis_open_file(FILE *file, int close_on_free, int *error, const stb_vorbis_alloc *alloc_buffer);
 extern unsigned int stb_vorbis_stream_length_in_samples(stb_vorbis *f);
 extern int stb_vorbis_get_samples_short_interleaved(stb_vorbis *f, int channels, short *buffer, int num_shorts);
+extern int stb_vorbis_get_samples_float_interleaved(stb_vorbis *f, int channels, float *buffer, int num_floats);
 extern int stb_vorbis_seek(stb_vorbis *f, unsigned int sample_number);
 // The whole file at once: returns frames, fills interleaved samples to free().
 extern int stb_vorbis_decode_filename(const char *filename, int *channels, int *sample_rate, short **output);

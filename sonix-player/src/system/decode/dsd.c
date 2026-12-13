@@ -72,6 +72,9 @@ struct dsd_file {
 	int n2;							// second-stage coefficients
 	int32_t h2[STAGE2_MAX];
 	int32_t *s1; // first-stage samples of one pass
+	// The compensation filter after the CIC (see COMP_FIR): per channel, its
+	// last COMP_TAPS - 1 inputs in front of the frames of the slab.
+	int32_t *comp[MAX_CHANNELS];
 };
 
 // ---------------------------------------------------------------------------
@@ -366,10 +369,9 @@ static bool produce(dsd_file_t *d) {
 // (16, 32, 64 or 128 bits) in a row. Its zeros sit exactly on the multiples of
 // 176.4 kHz, which are the only bands that fold back under 20 kHz here, so it
 // rejects them by 77 dB or more. What it lets through between those bands,
-// and its droop of 1.6 dB at 20 kHz, are the half-band decimator's to deal
-// with (decimate.h), which takes the result down to the headphones' rate
-// anyway. The coefficients are integers summing to a power of two, so every
-// sum below is exact.
+// and its droop of 0.74 dB at 20 kHz, are the compensation filter's below.
+// The coefficients are integers summing to a power of two, so every sum below
+// is exact.
 //
 // It runs in two stages, which give the same integers as the one filter: a
 // moving average of 8P bits is one of 16 bits followed by one of P taken every
@@ -388,9 +390,12 @@ static bool produce(dsd_file_t *d) {
 // DSD512, four times the data cache: measured on the Blaze, the DSD512 filter
 // took half the CPU.
 //
-// Gain +6 dB: a full-scale DSD signal is 50 % modulation, half of what the
-// stream can carry, so without it DSD plays 6 dB quieter than PCM. What goes
-// past full scale is clamped.
+// Then the compensation filter (COMP_FIR), and the gain: +3 dB, so SACD's
+// 0 dB (50 % modulation, half of what the stream can carry) comes out at
+// -3 dBFS and the peaks the format allows over it -- up to 71 % -- still fit.
+// It was +6 dB up to 1.3.0.7: the 0 dB of SACD sat on full scale and every
+// louder peak was clamped flat (A10 in the fix list). What still goes past
+// full scale is clamped.
 // ---------------------------------------------------------------------------
 
 #define PCM_RATE 176400
@@ -457,9 +462,41 @@ static const int32_t (*table_for(bool lsb_first))[256][4] {
 
 // Fills the history in front of each channel's bytes with DSD's idle pattern,
 // which the filter reads as silence.
+// The compensation filter, linear phase, at 176.4 kHz: together with the CIC
+// it is flat within 0.02 dB up to 20 kHz (the CIC alone falls 0.74 dB there)
+// and takes 89 dB or more off everything from 48 kHz up -- the shaped noise of
+// the modulator, which the CIC only lowers by 20-40 dB between its zeros. 31
+// taps, symmetric, so 16 multiplications a sample; 15 samples of delay
+// (85 us). Least squares against the CIC's inverse up to 20 kHz and zero
+// from 48 kHz, weighted 30 to 1 towards the stopband, scaled to exactly 1 at
+// DC. The CIC's response is the same at every DSD rate here (its period is
+// always one output period), so one filter serves all four.
+//
+// In integers, as the CIC: each coefficient times sqrt(2) (the +3 dB gain) in
+// Q30, the sums in 64 bits, one rounding at the end. In double it cost a
+// tenth of the X1600's core at every DSD rate, which with the effects on at
+// DSD512 left too little for the rest; integer multiply-adds take a fraction
+// of that. The first half and the centre, from the outermost tap in.
+#define COMP_TAPS 31
+#define COMP_HALF 15
+static const int32_t COMP_FIR[COMP_HALF + 1] = {
+	-16039,	   367788,	   1710737,	  2507996,	 -1432792,	-10189285, -11615576, 8612585,
+	37932870,  30377806,  -40255782, -112953473, -62578706, 166491018, 455877800, 588826356,
+};
+
+const int32_t *dsd_pcm_filter(int *taps) {
+	if (taps) {
+		*taps = COMP_TAPS;
+	}
+	return COMP_FIR;
+}
+
 static void history_clear(dsd_file_t *d) {
 	for (int c = 0; c < d->channels; c++) {
 		memset(d->chan[c] - d->taps, 0x69, (size_t)d->taps);
+		if (d->comp[c]) {
+			memset(d->comp[c], 0, sizeof(int32_t) * (COMP_TAPS - 1));
+		}
 	}
 }
 
@@ -483,10 +520,11 @@ static void stage1(const unsigned char *p, const int32_t (*t)[256][4], int32_t *
 static bool produce_pcm(dsd_file_t *d) {
 	d->pcm_frames = 0;
 	d->pcm_read = 0;
-	// The coefficients sum to 1 << sum_bits, which is 100 % modulation; with
-	// the gain of two, full scale is half of that.
-	const int shift = 32 - d->sum_bits;
-	const int32_t top = (1 << (d->sum_bits - 1)) - 1;
+	// The CIC's coefficients sum to 1 << sum_bits, which is 100 % modulation;
+	// with the compensation's sqrt(2) in Q30, 50 % comes out at -3 dBFS after
+	// a shift of sum_bits - 1.
+	const int shift = d->sum_bits - 1;
+	const int64_t half = (int64_t)1 << (shift - 1);
 
 	while (d->pcm_frames == 0) {
 		if (d->chan_read >= d->chan_len) {
@@ -508,26 +546,40 @@ static bool produce_pcm(dsd_file_t *d) {
 		}
 		const int r2 = d->r2, n2 = d->n2;
 		for (int c = 0; c < d->channels; c++) {
-			int32_t *out = d->pcm + c;
+			int32_t *line = d->comp[c] + COMP_TAPS - 1; // the CIC's outputs, after the history
 			for (int first = 0; first < frames; first += PASS_FRAMES) {
 				int n = frames - first < PASS_FRAMES ? frames - first : PASS_FRAMES;
 				// An output's window starts three periods before its own, in the
 				// history for the first ones.
 				stage1(d->chan[c] + d->chan_read + (first - 3) * d->step, d->table, d->s1, r2 * (n - 1) + n2);
-				for (int i = 0; i < n; i++, out += d->channels) {
+				for (int i = 0; i < n; i++) {
 					const int32_t *s = d->s1 + r2 * i;
 					int32_t acc = 0;
 					for (int r = 0; r < n2; r++) {
 						acc += d->h2[r] * s[r];
 					}
-					if (acc > top) {
-						acc = top;
-					} else if (acc < -top) {
-						acc = -top;
-					}
-					*out = (int32_t)((uint32_t)acc << shift);
+					line[first + i] = acc;
 				}
 			}
+			// The compensation filter over the slab, the pairs either side of
+			// the centre added first (at most 2^29: they fit), then the gain's
+			// shift, rounded, and the clamp.
+			int32_t *out = d->pcm + c;
+			for (int i = 0; i < frames; i++, out += d->channels) {
+				const int32_t *x = line + i - (COMP_TAPS - 1);
+				int64_t y = (int64_t)COMP_FIR[COMP_HALF] * x[COMP_HALF];
+				for (int k = 0; k < COMP_HALF; k++) {
+					y += (int64_t)COMP_FIR[k] * (x[k] + x[COMP_TAPS - 1 - k]);
+				}
+				int64_t v = (y + half) >> shift;
+				if (v > INT32_MAX) {
+					v = INT32_MAX;
+				} else if (v < INT32_MIN) {
+					v = INT32_MIN;
+				}
+				*out = (int32_t)v;
+			}
+			memmove(d->comp[c], line + frames - (COMP_TAPS - 1), sizeof(int32_t) * (COMP_TAPS - 1));
 		}
 		d->chan_read += frames * d->step;
 		d->pcm_frames = frames;
@@ -563,9 +615,22 @@ bool dsd_to_pcm(dsd_file_t *d) {
 			return false;
 		}
 	}
+	int32_t *comp[MAX_CHANNELS] = {0};
+	for (int c = 0; c < d->channels; c++) {
+		comp[c] = calloc((size_t)(COMP_TAPS - 1 + d->pcm_capacity), sizeof(int32_t));
+		if (!comp[c]) {
+			for (int k = 0; k <= c; k++) {
+				free(comp[k]);
+				free(lines[k]);
+			}
+			free(s1);
+			return false;
+		}
+	}
 	for (int c = 0; c < d->channels; c++) {
 		free(d->chan[c]);
 		d->chan[c] = lines[c] + taps;
+		d->comp[c] = comp[c];
 	}
 	d->step = step;
 	d->taps = taps;
@@ -583,7 +648,8 @@ bool dsd_to_pcm(dsd_file_t *d) {
 	d->pcm_frames = 0;
 	d->pcm_read = 0;
 	history_clear(d);
-	printf("dsd: DSD%d filtered to PCM %d Hz (8-byte table, %d-tap second stage)\n", d->multiple, PCM_RATE, d->n2);
+	printf("dsd: DSD%d filtered to PCM %d Hz (8-byte table, %d-tap second stage, %d-tap compensation)\n",
+		   d->multiple, PCM_RATE, d->n2, COMP_TAPS);
 	return true;
 }
 
@@ -670,6 +736,9 @@ void dsd_close(dsd_file_t *d) {
 	}
 	for (int c = 0; c < MAX_CHANNELS; c++) {
 		free(d->chan[c] && d->pcm_mode ? d->chan[c] - d->taps : d->chan[c]);
+	}
+	for (int c = 0; c < MAX_CHANNELS; c++) {
+		free(d->comp[c]);
 	}
 	free(d->raw);
 	free(d->pcm);

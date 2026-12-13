@@ -1,0 +1,8 @@
+# Fallos conocidos del banco de audio (tools/audiobench.c).
+#
+# Una prueba listada aquí se reporta sin parar make test. Cuando pasa, el banco
+# lo dice y su línea se borra: desde ese momento, volver a fallar rompe la
+# compilación.
+#
+# Línea base del 28 nov 2026 (rama motor-audio sobre 1.3.0.7-blaze): 16 fallos,
+# A1-A4, A9, A10, A15-A17 y A19. Todos arreglados el 29 nov; la lista está vacía.

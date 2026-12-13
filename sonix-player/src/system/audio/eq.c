@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "src/system/audio/effects.h"
 #include "src/system/audio/replaygain.h"
 #include "src/system/core/config.h"
 
@@ -80,8 +81,8 @@ static volatile int direct_on;
 static volatile int eq_switch, mseb_switch, peq_switch, sf_switch, bal_switch, mono_switch, cf_switch;
 static void direct_apply(void);
 static volatile int bal_tenths;	  // -200..200, the slider's own value
-static volatile int bal_left_q15; // the two attenuations, 32768 = untouched
-static volatile int bal_right_q15;
+static volatile double bal_left_gain; // the two attenuations, 1.0 = untouched
+static volatile double bal_right_gain;
 
 static int clamp_balance(int tenths) {
 	if (tenths < BALANCE_MIN) {
@@ -96,33 +97,15 @@ static int clamp_balance(int tenths) {
 	return ((tenths < 0 ? tenths - step / 2 : tenths + step / 2) / step) * step;
 }
 
-// 10^(-dB/20) in Q15, without a pow() call anywhere near the audio path: every
-// half decibel of attenuation from 0 to 20 dB, which is the whole range the
-// slider can ask for.
-static int attenuation_q15(int tenths_down) {
-	static const int TABLE[41] = {
-		32768, 30935, 29205, 27571, 26029, 24573, 23198, 21900, 20675, 19519, 18427,
-		17396, 16423, 15504, 14637, 13818, 13045, 12315, 11627, 10976, 10362, 9783,
-		9235,  8719,  8231,  7771,  7336,  6925,  6538,  6172,  5827,  5501,  5193,
-		4903,  4629,  4370,  4125,  3894,  3677,  3471,  3277,
-	};
-	int index = tenths_down / BALANCE_STEP;
-	if (index < 0) {
-		index = 0;
-	}
-	if (index > 40) {
-		index = 40;
-	}
-	return TABLE[index];
-}
-
 static void balance_set_gains(int tenths) {
 	bal_tenths = tenths;
 	// Only ever downwards: the channel being favoured is left alone and the
 	// other one turned down, so a track already at full scale cannot be pushed
 	// into clipping by a balance setting.
-	bal_left_q15 = tenths > 0 ? attenuation_q15(tenths) : 32768;
-	bal_right_q15 = tenths < 0 ? attenuation_q15(-tenths) : 32768;
+	// Worked out here, on the interface thread: the audio thread only
+	// multiplies.
+	bal_left_gain = tenths > 0 ? pow(10.0, -tenths / 200.0) : 1.0;
+	bal_right_gain = tenths < 0 ? pow(10.0, tenths / 200.0) : 1.0;
 }
 
 static volatile int cf_enabled;
@@ -135,9 +118,9 @@ static volatile int cf_delay_us = CROSSFEED_DELAY_DEFAULT;
 #define CF_DELAY_MAX_SAMPLES 256
 
 typedef struct {
-	int32_t line[CF_DELAY_MAX_SAMPLES];
+	double line[CF_DELAY_MAX_SAMPLES];
 	int pos;
-	int32_t lp; // one-pole low-pass state, Q8 above the sample
+	double lp; // one-pole low-pass state
 } cf_channel_t;
 
 static cf_channel_t cf_left, cf_right;
@@ -148,9 +131,9 @@ static int cf_ready_rate;
 static int cf_ready_cutoff;
 static int cf_ready_delay_us;
 static int cf_delay_samples;
-static int cf_alpha_q15;   // low-pass coefficient
-static int cf_feed_q15;    // how much of the opposite channel
-static int cf_direct_q15;  // and how much of its own, so the level does not rise
+static double cf_alpha;  // low-pass coefficient
+static double cf_feed;	// k: how much of the difference the other channel makes
+static double cf_guard; // the level, 1.0 or under: what keeps the worst case from clipping
 
 static int clamp_step(int value, int min, int max, int step) {
 	if (value < min) {
@@ -1259,8 +1242,8 @@ void mseb_save(void) {
 #define EQ_MAX_CHANNELS 2
 
 typedef struct {
-	float b0, b1, b2, a1, a2; // normalized coefficients
-	float z1[EQ_MAX_CHANNELS], z2[EQ_MAX_CHANNELS]; // direct form II transposed state
+	double b0, b1, b2, a1, a2; // normalized coefficients
+	double z1[EQ_MAX_CHANNELS], z2[EQ_MAX_CHANNELS]; // direct form II transposed state
 } biquad_t;
 
 // The shapes a biquad can take. The first three serve MSEB and the graphic EQ;
@@ -1326,16 +1309,58 @@ static const mseb_def_t MSEB_DEFS[] = {
 #define PEQ_SLOT0 (MSEB_FILTERS + EQ_BANDS)
 static biquad_t chain[CHAIN_SLOTS];
 static bool chain_active[CHAIN_SLOTS];
+
+static bool bank_any_active(const bool *active, int from, int to) {
+	for (int b = from; b < to; b++) {
+		if (active[b]) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// ---------------------------------------------------------------------------
+// The change of a setting (A16)
+//
+// New coefficients on the old state make a filter jump: moving a band from
+// -3 to +3 dB put a click at -47 dBFS above 8 kHz. And the level has to move
+// with the filters without ever leaving a boost unguarded. So a rebuild that
+// is not a new stream starts a transition, in three steps:
+//
+//   1. every gain that has to come down glides down (GLIDE_MS, a raised
+//      cosine), still in front of the old filters;
+//   2. the output slides from the old bank to the new one (XFADE_MS, a raised
+//      cosine). Both banks run on the same input all through the transition,
+//      the new one from the old one's state, so by the time it is heard its
+//      own start-up has died away;
+//   3. every gain that goes up glides up, now in front of the new filters.
+//
+// A setting changed during a transition waits for its end (50 ms at most) to
+// be built: the next rebuild starts from a settled chain.
+// ---------------------------------------------------------------------------
+
+#define XFADE_MS 10
+static biquad_t chain_prev[CHAIN_SLOTS];
+static bool prev_active[CHAIN_SLOTS];
+static bool xfading;		  // the old bank is still in the transition
+static int trans_t, trans_end; // frames into the transition, and its length; trans_t == trans_end is none
+static int xfade_start, xfade_len;
+static int glide_len;
+static double pregain_from, mseb_from; // where each gain started
+static int pregain_delay, mseb_delay;  // frames before each starts to move
 // The graphic equaliser and the parametric's headroom: what their samples are
 // scaled by right now, and where their boosts say it should sit.
-static float pregain = 1.0f;
-static float pregain_target = 1.0f;
+static double pregain = 1.0;
+static double pregain_target = 1.0;
 
 // MSEB's, which is a different thing computed a different way -- see the note
 // over mseb_auto_preamp_db(). Kept in dB as well because the settings page
 // reports it and because it can be positive.
-static float mseb_pregain = 1.0f;
-static float mseb_pregain_target = 1.0f;
+static double mseb_pregain = 1.0;
+static double mseb_pregain_target = 1.0;
+
+// The glide of both towards their targets, see "the change of a setting".
+#define GLIDE_MS 20
 static float mseb_pregain_db;
 static unsigned built_version;
 static int built_rate;
@@ -1418,11 +1443,11 @@ static bool biquad_set_coeffs(biquad_t *f, int type, int freq, double gain_db, d
 		}
 	}
 
-	f->b0 = (float)(b0 / a0);
-	f->b1 = (float)(b1 / a0);
-	f->b2 = (float)(b2 / a0);
-	f->a1 = (float)(a1 / a0);
-	f->a2 = (float)(a2 / a0);
+	f->b0 = b0 / a0;
+	f->b1 = b1 / a0;
+	f->b2 = b2 / a0;
+	f->a1 = a1 / a0;
+	f->a2 = a2 / a0;
 	return true;
 }
 
@@ -1737,6 +1762,13 @@ static void filters_rebuild(int rate) {
 	double max_boost = 0;
 	int active = 0;
 
+	// The bank as it was, to fade out of: none for a new stream.
+	xfading = !rate_changed && bank_any_active(chain_active, 0, CHAIN_SLOTS);
+	if (xfading) {
+		memcpy(chain_prev, chain, sizeof(chain));
+		memcpy(prev_active, chain_active, sizeof(chain_active));
+	}
+
 	// MSEB's gains stay out of max_boost: its level is settled by its own
 	// pre-gain, further down, on the algorithm the stock module uses.
 	for (int i = 0; i < MSEB_FILTERS; i++) {
@@ -1784,7 +1816,7 @@ static void filters_rebuild(int rate) {
 	// MSEB's own level, from its own bank. Its filters are the first thing the
 	// sample meets, and this is applied immediately in front of them.
 	mseb_pregain_db = mseb_auto_preamp_db(rate);
-	mseb_pregain_target = (float)pow(10.0, (double)mseb_pregain_db / 20.0);
+	mseb_pregain_target = pow(10.0, (double)mseb_pregain_db / 20.0);
 
 	// The anti-clip headroom (the stock's geq_pre_gain), for the graphic
 	// equaliser and the parametric. Not applied as a step: eq_process ramps the
@@ -1801,14 +1833,32 @@ static void filters_rebuild(int rate) {
 	double manual = peq_enabled ? (double)peq_preamp_tenths / 10.0 : 0.0;
 	double level_db = headroom_db(max_boost, manual);
 	// Whatever the two stages still leave over full scale comes off here, in
-	// front of the graphic equaliser and the parametric. The chain is float,
-	// so where in it the cut is made does not matter, only that it is made
+	// front of the graphic equaliser and the parametric. The chain is floating
+	// point, so where in it the cut is made does not matter, only that it is made
 	// before the output clamps.
 	double guard_db = clip_guard_db(rate, (double)mseb_pregain_db + level_db);
-	pregain_target = (float)pow(10.0, (level_db + guard_db) / 20.0);
+	pregain_target = pow(10.0, (level_db + guard_db) / 20.0);
 	if (rate_changed) {
 		pregain = pregain_target;
 		mseb_pregain = mseb_pregain_target;
+		trans_t = trans_end = 0;
+	} else {
+		// The transition: what comes down first, then the cross-fade, then
+		// what goes up.
+		glide_len = rate * GLIDE_MS / 1000;
+		bool down = pregain_target < pregain || mseb_pregain_target < mseb_pregain;
+		xfade_start = down ? glide_len : 0;
+		xfade_len = xfading ? rate * XFADE_MS / 1000 : 0;
+		int up_at = xfade_start + xfade_len;
+		pregain_from = pregain;
+		mseb_from = mseb_pregain;
+		pregain_delay = pregain_target < pregain ? 0 : up_at;
+		mseb_delay = mseb_pregain_target < mseb_pregain ? 0 : up_at;
+		trans_t = 0;
+		// Nothing to fade from and nothing to move: no transition at all, so
+		// a chain that ends up flat is left alone at once (bit-perfect).
+		bool moves = xfading || pregain_target != pregain || mseb_pregain_target != mseb_pregain;
+		trans_end = moves ? up_at + glide_len : 0;
 	}
 
 	built_version = settings_version;
@@ -1914,7 +1964,7 @@ int eq_auto_headroom_tenths(void) {
 // The chain runs over a block in passes of up to EQ_PASS_FRAMES frames. A pass
 // first works out the two pre-gains frame by frame, then runs the active
 // filters over every frame of the pass, two at a time, with their coefficients
-// and state held in locals and both channels together. Every sample goes through the same float
+// and state held in locals and both channels together. Every sample goes through the same
 // operations, in the same order, as it would one sample at a time through the
 // whole chain:
 //
@@ -1925,17 +1975,17 @@ int eq_auto_headroom_tenths(void) {
 // two is Sonix's and sits in front of the filters it is protecting.
 #define EQ_PASS_FRAMES 256
 
-static float pass_buf[EQ_PASS_FRAMES * EQ_MAX_CHANNELS]; // interleaved, as the block
-static float pass_mseb_gain[EQ_PASS_FRAMES];
-static float pass_gain[EQ_PASS_FRAMES];
+static double xfade_buf[EQ_PASS_FRAMES * EQ_MAX_CHANNELS]; // the old bank's pass, during a cross-fade
+static double pass_mseb_gain[EQ_PASS_FRAMES];
+static double pass_gain[EQ_PASS_FRAMES];
 
 // Direct form II transposed, one channel.
-static void biquad_run_mono(biquad_t *f, float *buf, int n) {
-	const float b0 = f->b0, b1 = f->b1, b2 = f->b2, a1 = f->a1, a2 = f->a2;
-	float z1 = f->z1[0], z2 = f->z2[0];
+static void biquad_run_mono(biquad_t *f, double *buf, int n) {
+	const double b0 = f->b0, b1 = f->b1, b2 = f->b2, a1 = f->a1, a2 = f->a2;
+	double z1 = f->z1[0], z2 = f->z2[0];
 	for (int i = 0; i < n; i++) {
-		float x = buf[i];
-		float y = b0 * x + z1;
+		double x = buf[i];
+		double y = b0 * x + z1;
 		z1 = b1 * x - a1 * y + z2;
 		z2 = b2 * x - a2 * y;
 		buf[i] = y;
@@ -1946,15 +1996,15 @@ static void biquad_run_mono(biquad_t *f, float *buf, int n) {
 
 // The same, on an interleaved stereo buffer. The two channels are independent
 // recursions, so the core works on one while the other waits for a result.
-static void biquad_run_stereo(biquad_t *f, float *buf, int n) {
-	const float b0 = f->b0, b1 = f->b1, b2 = f->b2, a1 = f->a1, a2 = f->a2;
-	float z1l = f->z1[0], z2l = f->z2[0];
-	float z1r = f->z1[1], z2r = f->z2[1];
+static void biquad_run_stereo(biquad_t *f, double *buf, int n) {
+	const double b0 = f->b0, b1 = f->b1, b2 = f->b2, a1 = f->a1, a2 = f->a2;
+	double z1l = f->z1[0], z2l = f->z2[0];
+	double z1r = f->z1[1], z2r = f->z2[1];
 	for (int i = 0; i < n; i++) {
-		float xl = buf[2 * i];
-		float xr = buf[2 * i + 1];
-		float yl = b0 * xl + z1l;
-		float yr = b0 * xr + z1r;
+		double xl = buf[2 * i];
+		double xr = buf[2 * i + 1];
+		double yl = b0 * xl + z1l;
+		double yr = b0 * xr + z1r;
 		z1l = b1 * xl - a1 * yl + z2l;
 		z1r = b1 * xr - a1 * yr + z2r;
 		z2l = b2 * xl - a2 * yl;
@@ -1968,92 +2018,28 @@ static void biquad_run_stereo(biquad_t *f, float *buf, int n) {
 	f->z2[1] = z2r;
 }
 
-// Two filters in a row, `f` then `g`, in one walk of the buffer: each sample
-// leaves `f` and goes straight into `g`. The operations on it are the ones the
-// two single walks make, in the same order -- only the loads and stores of the
-// buffer between them are gone.
-static void biquad_run_mono2(biquad_t *f, biquad_t *g, float *buf, int n) {
-	const float fb0 = f->b0, fb1 = f->b1, fb2 = f->b2, fa1 = f->a1, fa2 = f->a2;
-	const float gb0 = g->b0, gb1 = g->b1, gb2 = g->b2, ga1 = g->a1, ga2 = g->a2;
-	float fz1 = f->z1[0], fz2 = f->z2[0];
-	float gz1 = g->z1[0], gz2 = g->z2[0];
-	for (int i = 0; i < n; i++) {
-		float x = buf[i];
-		float y = fb0 * x + fz1;
-		fz1 = fb1 * x - fa1 * y + fz2;
-		fz2 = fb2 * x - fa2 * y;
-		float w = gb0 * y + gz1;
-		gz1 = gb1 * y - ga1 * w + gz2;
-		gz2 = gb2 * y - ga2 * w;
-		buf[i] = w;
-	}
-	f->z1[0] = fz1;
-	f->z2[0] = fz2;
-	g->z1[0] = gz1;
-	g->z2[0] = gz2;
-}
-
-static void biquad_run_stereo2(biquad_t *f, biquad_t *g, float *buf, int n) {
-	const float fb0 = f->b0, fb1 = f->b1, fb2 = f->b2, fa1 = f->a1, fa2 = f->a2;
-	const float gb0 = g->b0, gb1 = g->b1, gb2 = g->b2, ga1 = g->a1, ga2 = g->a2;
-	float fz1l = f->z1[0], fz2l = f->z2[0], fz1r = f->z1[1], fz2r = f->z2[1];
-	float gz1l = g->z1[0], gz2l = g->z2[0], gz1r = g->z1[1], gz2r = g->z2[1];
-	for (int i = 0; i < n; i++) {
-		float xl = buf[2 * i];
-		float xr = buf[2 * i + 1];
-		float yl = fb0 * xl + fz1l;
-		float yr = fb0 * xr + fz1r;
-		fz1l = fb1 * xl - fa1 * yl + fz2l;
-		fz1r = fb1 * xr - fa1 * yr + fz2r;
-		fz2l = fb2 * xl - fa2 * yl;
-		fz2r = fb2 * xr - fa2 * yr;
-		float wl = gb0 * yl + gz1l;
-		float wr = gb0 * yr + gz1r;
-		gz1l = gb1 * yl - ga1 * wl + gz2l;
-		gz1r = gb1 * yr - ga1 * wr + gz2r;
-		gz2l = gb2 * yl - ga2 * wl;
-		gz2r = gb2 * yr - ga2 * wr;
-		buf[2 * i] = wl;
-		buf[2 * i + 1] = wr;
-	}
-	f->z1[0] = fz1l;
-	f->z2[0] = fz2l;
-	f->z1[1] = fz1r;
-	f->z2[1] = fz2r;
-	g->z1[0] = gz1l;
-	g->z2[0] = gz2l;
-	g->z1[1] = gz1r;
-	g->z2[1] = gz2r;
-}
-
-// The active filters of slots [from, to), in slot order, two at a time.
-static void slots_run_pass(float *buf, int n, int channels, int from, int to) {
-	biquad_t *held = NULL; // an active filter waiting for a second one
+// The active filters of slots [from, to) of a bank, in slot order, one walk
+// of the buffer each.
+//
+// One at a time, not two: two filters in one walk need some 22 doubles live at
+// once, and the device's ABI (o32, 32-bit FPU registers) has 16 that hold a
+// double, so the pair spilled to the stack on every sample. Measured on the
+// X1600 with 15 filters at 192 kHz: 31.7 % of the core in pairs, 21.0 % one at
+// a time. (In float, with 32 registers, the pairs were the faster way.)
+static void slots_run_pass(biquad_t *bank, const bool *active, double *buf, int n, int channels, int from, int to) {
 	for (int b = from; b < to; b++) {
-		if (!chain_active[b]) {
-			continue;
-		}
-		if (!held) {
-			held = &chain[b];
+		if (!active[b]) {
 			continue;
 		}
 		if (channels == 2) {
-			biquad_run_stereo2(held, &chain[b], buf, n);
+			biquad_run_stereo(&bank[b], buf, n);
 		} else {
-			biquad_run_mono2(held, &chain[b], buf, n);
-		}
-		held = NULL;
-	}
-	if (held) {
-		if (channels == 2) {
-			biquad_run_stereo(held, buf, n);
-		} else {
-			biquad_run_mono(held, buf, n);
+			biquad_run_mono(&bank[b], buf, n);
 		}
 	}
 }
 
-static void gain_run_pass(float *buf, int n, int channels, const float *gain) {
+static void gain_run_pass(double *buf, int n, int channels, const double *gain) {
 	for (int i = 0; i < n; i++) {
 		for (int c = 0; c < channels; c++) {
 			buf[i * channels + c] = buf[i * channels + c] * gain[i];
@@ -2065,8 +2051,8 @@ static void gain_run_pass(float *buf, int n, int channels, const float *gain) {
 // exactly 1 is not applied: the product would be the sample itself. Only for
 // samples known not to be denormal -- converted from the decoder, or scaled
 // from those -- since an FPU that flushes denormals turns x * 1 into zero.
-static void gain_run_const(float *buf, int samples, float gain, bool skip_unity) {
-	if (skip_unity && gain == 1.0f) {
+static void gain_run_const(double *buf, int samples, double gain, bool skip_unity) {
+	if (skip_unity && gain == 1.0) {
 		return;
 	}
 	for (int i = 0; i < samples; i++) {
@@ -2074,70 +2060,78 @@ static void gain_run_const(float *buf, int samples, float gain, bool skip_unity)
 	}
 }
 
-static bool slots_any_active(int from, int to) {
-	for (int b = from; b < to; b++) {
-		if (chain_active[b]) {
-			return true;
-		}
+
+static bool slots_any_active(int from, int to) { return bank_any_active(chain_active, from, to); }
+
+// A raised cosine from 0 to 1 over `len` frames, `t` frames in.
+static inline double ramp(int t, int len) {
+	if (t <= 0) {
+		return 0.0;
 	}
-	return false;
+	if (t >= len) {
+		return 1.0;
+	}
+	return 0.5 - 0.5 * cos(M_PI * (double)t / len);
 }
 
-// Both gains move toward their targets a step at a time rather than jumping.
-// The stock MSEB module has no such ramp -- its coefficient is recomputed and
-// used -- so this is a Sonix choice and a deliberate difference: it changes
-// nothing about where the gain settles, only how it gets there, and without it
-// a moving slider crackles.
-static inline void pregain_glide(float step) {
-	if (pregain < pregain_target) {
-		pregain += step;
-		if (pregain > pregain_target) {
-			pregain = pregain_target;
-		}
-	} else if (pregain > pregain_target) {
-		pregain -= step;
-		if (pregain < pregain_target) {
-			pregain = pregain_target;
-		}
-	}
-
-	if (mseb_pregain < mseb_pregain_target) {
-		mseb_pregain += step;
-		if (mseb_pregain > mseb_pregain_target) {
-			mseb_pregain = mseb_pregain_target;
-		}
-	} else if (mseb_pregain > mseb_pregain_target) {
-		mseb_pregain -= step;
-		if (mseb_pregain < mseb_pregain_target) {
-			mseb_pregain = mseb_pregain_target;
-		}
+// The gains one frame further into the transition. The stock MSEB module has
+// no ramp -- its coefficient is recomputed and used -- so this is a Sonix
+// choice and a deliberate difference: it changes nothing about where the gains
+// settle, only how they get there. A cosine and not a straight line: the
+// corners where a straight glide starts and stops are a click of their own.
+static inline void transition_step(void) {
+	trans_t++;
+	pregain = pregain_from + (pregain_target - pregain_from) * ramp(trans_t - pregain_delay, glide_len);
+	mseb_pregain = mseb_from + (mseb_pregain_target - mseb_from) * ramp(trans_t - mseb_delay, glide_len);
+	if (trans_t >= trans_end) {
+		pregain = pregain_target;
+		mseb_pregain = mseb_pregain_target;
+		xfading = false;
 	}
 }
 
-// One pass through the chain: pass_buf holds `n` frames on the way in and on
-// the way out. The pre-gains advance one step per frame, before that frame.
-//
-// Both pre-gains at their targets is the usual case -- they move only for the
-// few milliseconds after a setting changes -- and then every frame of the pass
-// would get the same two values: the pass takes them as constants.
-static void chain_run_pass(int n, int channels, float step) {
-	if (pregain == pregain_target && mseb_pregain == mseb_pregain_target) {
-		bool mseb = slots_any_active(0, MSEB_FILTERS);
-		gain_run_const(pass_buf, n * channels, mseb_pregain, true);
-		slots_run_pass(pass_buf, n, channels, 0, MSEB_FILTERS);
-		gain_run_const(pass_buf, n * channels, pregain, !mseb);
-		slots_run_pass(pass_buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
+static void bank_pass(biquad_t *bank, const bool *active, double *buf, int n, int channels, bool steady) {
+	if (steady) {
+		bool mseb = bank_any_active(active, 0, MSEB_FILTERS);
+		gain_run_const(buf, n * channels, mseb_pregain, true);
+		slots_run_pass(bank, active, buf, n, channels, 0, MSEB_FILTERS);
+		gain_run_const(buf, n * channels, pregain, !mseb);
+		slots_run_pass(bank, active, buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
 		return;
 	}
-	for (int i = 0; i < n; i++) {
-		pregain_glide(step);
-		pass_mseb_gain[i] = mseb_pregain;
-		pass_gain[i] = pregain;
+	gain_run_pass(buf, n, channels, pass_mseb_gain);
+	slots_run_pass(bank, active, buf, n, channels, 0, MSEB_FILTERS);
+	gain_run_pass(buf, n, channels, pass_gain);
+	slots_run_pass(bank, active, buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
+}
+
+static double pass_fade[EQ_PASS_FRAMES];
+
+static void chain_run_pass(double *buf, int n, int channels) {
+	bool moving = trans_t < trans_end;
+	bool fading = moving && xfading;
+	if (moving) {
+		for (int i = 0; i < n; i++) {
+			transition_step();
+			pass_mseb_gain[i] = mseb_pregain;
+			pass_gain[i] = pregain;
+			pass_fade[i] = ramp(trans_t - xfade_start, xfade_len);
+		}
 	}
-	gain_run_pass(pass_buf, n, channels, pass_mseb_gain);
-	slots_run_pass(pass_buf, n, channels, 0, MSEB_FILTERS);
-	gain_run_pass(pass_buf, n, channels, pass_gain);
-	slots_run_pass(pass_buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
+	if (fading) {
+		memcpy(xfade_buf, buf, sizeof(double) * (size_t)(n * channels));
+		bank_pass(chain_prev, prev_active, xfade_buf, n, channels, !moving);
+	}
+	bank_pass(chain, chain_active, buf, n, channels, !moving);
+	if (fading) {
+		for (int i = 0; i < n; i++) {
+			double a = pass_fade[i];
+			for (int c = 0; c < channels; c++) {
+				int k = i * channels + c;
+				buf[k] = a * buf[k] + (1.0 - a) * xfade_buf[k];
+			}
+		}
+	}
 }
 
 static bool process_prepare(int frame_count, int channels, int sample_rate) {
@@ -2147,84 +2141,43 @@ static bool process_prepare(int frame_count, int channels, int sample_rate) {
 	if (channels > EQ_MAX_CHANNELS) {
 		return false; // only mono/stereo hardware here
 	}
-	if (built_version != settings_version || built_rate != sample_rate) {
+	// A new rate rebuilds at once; a new setting waits for the transition
+	// of the previous one to end.
+	if (built_rate != sample_rate || (built_version != settings_version && trans_t >= trans_end)) {
 		filters_rebuild(sample_rate);
 	}
 	// Switched on but with nothing to do: every band at 0 dB (a flat preset,
 	// or the PEQ on with its filters zeroed) and both pre-gains settled at
-	// unity. The pass would still turn every sample into a float and back --
+	// unity. The pass would still turn every sample into a double and back --
 	// two conversions, a clamp and a rounding per sample for an identical
-	// result, or worse than identical on the 32-bit path, where a float's 24
-	// bits of mantissa round off the bottom of a sample that uses more. Only
-	// once the gains have finished gliding, so a slider brought back to flat
-	// still lands smoothly.
-	if (!slots_any_active(0, CHAIN_SLOTS) && pregain == 1.0f && pregain_target == 1.0f && mseb_pregain == 1.0f &&
-		mseb_pregain_target == 1.0f) {
+	// result, and Direct and the bit-perfect checks of tools/audiobench.c ask
+	// for identical. Only once the gains have finished gliding, so a slider
+	// brought back to flat still lands smoothly.
+	if (!slots_any_active(0, CHAIN_SLOTS) && pregain == 1.0 && pregain_target == 1.0 && mseb_pregain == 1.0 &&
+		mseb_pregain_target == 1.0 && trans_t >= trans_end) {
 		return false;
 	}
 	return true;
 }
 
-void eq_process(short *frames, int frame_count, int channels, int sample_rate) {
-	if (!process_prepare(frame_count, channels, sample_rate)) {
-		return;
-	}
+// The chain runs in double on samples scaled to [-1, 1), whatever their
+// width: a 16-bit track following a 24-bit one finds the filters' state at the
+// same scale, and a double's 53 bits of mantissa keep the arithmetic noise
+// some 300 dB under full scale. In single precision (24 bits), as it was until
+// 1.3.0.7, the noise of a bass shelf or the 31 Hz band reached -62 dBFS at
+// 192 kHz, and the response of a low shelf strayed by 0.17 dB: poles that sit
+// close to the unit circle need the bits (A1 in tools/audiobench-conocidos).
+//
+// The conversion to and from the samples is src/system/dsp/dsp.c's, once for
+// the whole chain.
 
-	// Per-sample pregain step sized for a ~20 ms glide at this rate.
-	float step = 1.0f / ((float)sample_rate * 0.02f);
+_Static_assert(FX_PASS_FRAMES == EQ_PASS_FRAMES, "dsp.c's passes must fit the gain arrays above");
 
-	for (int done = 0; done < frame_count; done += EQ_PASS_FRAMES) {
-		int n = frame_count - done < EQ_PASS_FRAMES ? frame_count - done : EQ_PASS_FRAMES;
-		short *in = frames + (size_t)done * channels;
-		int samples = n * channels;
+bool eq_dsp_prepare(int channels, int sample_rate) { return process_prepare(1, channels, sample_rate); }
 
-		for (int i = 0; i < samples; i++) {
-			pass_buf[i] = (float)in[i];
-		}
-		chain_run_pass(n, channels, step);
-		for (int i = 0; i < samples; i++) {
-			float x = pass_buf[i];
-			if (x > 32767.0f) {
-				x = 32767.0f;
-			} else if (x < -32768.0f) {
-				x = -32768.0f;
-			}
-			in[i] = (short)(x >= 0 ? x + 0.5f : x - 0.5f);
-		}
-	}
-}
-
-void eq_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate) {
-	if (!process_prepare(frame_count, channels, sample_rate)) {
-		return;
-	}
-
-	float step = 1.0f / ((float)sample_rate * 0.02f);
-
-	// The filters run in the same float chain either width uses; the samples
-	// are scaled down to the 16-bit range on the way in and back up on the way
-	// out, so the coefficients' numeric range (and the shared z-state, when a
-	// 16-bit track follows a 24-bit one) behaves identically in both paths.
-	const float down = 1.0f / 65536.0f;
-	for (int done = 0; done < frame_count; done += EQ_PASS_FRAMES) {
-		int n = frame_count - done < EQ_PASS_FRAMES ? frame_count - done : EQ_PASS_FRAMES;
-		int32_t *in = frames + (size_t)done * channels;
-		int samples = n * channels;
-
-		for (int i = 0; i < samples; i++) {
-			pass_buf[i] = (float)in[i] * down;
-		}
-		chain_run_pass(n, channels, step);
-		for (int i = 0; i < samples; i++) {
-			float x = pass_buf[i];
-			if (x > 32767.0f) {
-				x = 32767.0f;
-			} else if (x < -32768.0f) {
-				x = -32768.0f;
-			}
-			in[i] = (int32_t)(x * 65536.0f);
-		}
-	}
+void eq_dsp_run(double *buf, int n, int channels, int sample_rate) {
+	(void)sample_rate; // the glide and the cross-fade were sized at the rebuild
+	chain_run_pass(buf, n, channels);
 }
 
 // ---------------------------------------------------------------------------
@@ -2274,31 +2227,14 @@ void balance_set_value(int tenths_db) {
 
 int balance_get_value(void) { return bal_tenths; }
 
-void balance_process(short *frames, int frame_count, int channels) {
-	if (!bal_enabled || bal_tenths == BALANCE_CENTRE || channels != 2 || frame_count <= 0 || !frames) {
-		return;
-	}
+bool balance_dsp_active(int channels) { return bal_enabled && bal_tenths != BALANCE_CENTRE && channels == 2; }
 
-	int gl = bal_left_q15;
-	int gr = bal_right_q15;
-	for (int n = 0; n < frame_count; n++) {
-		// Attenuation only, so the product cannot leave the 16-bit range and
-		// there is nothing to clamp.
-		frames[n * 2] = (short)((frames[n * 2] * gl) >> 15);
-		frames[n * 2 + 1] = (short)((frames[n * 2 + 1] * gr) >> 15);
-	}
-}
-
-void balance_process_s32(int32_t *frames, int frame_count, int channels) {
-	if (!bal_enabled || bal_tenths == BALANCE_CENTRE || channels != 2 || frame_count <= 0 || !frames) {
-		return;
-	}
-
-	int64_t gl = bal_left_q15;
-	int64_t gr = bal_right_q15;
-	for (int n = 0; n < frame_count; n++) {
-		frames[n * 2] = (int32_t)((frames[n * 2] * gl) >> 15);
-		frames[n * 2 + 1] = (int32_t)((frames[n * 2 + 1] * gr) >> 15);
+// Attenuation only: nothing here can leave the range.
+void balance_dsp_run(double *buf, int n) {
+	double gl = bal_left_gain, gr = bal_right_gain;
+	for (int i = 0; i < n; i++) {
+		buf[2 * i] *= gl;
+		buf[2 * i + 1] *= gr;
 	}
 }
 
@@ -2311,93 +2247,33 @@ void mono_set_enabled(bool enabled) {
 
 bool mono_get_enabled(void) { return mono_switch != 0; }
 
-// The mean of the two channels, rounded towards zero: it cannot leave the
-// range of either.
-void mono_process(short *frames, int frame_count, int channels) {
-	if (!mono_enabled || channels != 2 || frame_count <= 0 || !frames) {
-		return;
-	}
-	for (int n = 0; n < frame_count; n++) {
-		short m = (short)(((int)frames[n * 2] + (int)frames[n * 2 + 1]) / 2);
-		frames[n * 2] = m;
-		frames[n * 2 + 1] = m;
+bool mono_dsp_active(int channels) { return mono_enabled && channels == 2; }
+
+// The mean of the two channels: it cannot leave the range of either.
+void mono_dsp_run(double *buf, int n) {
+	for (int i = 0; i < n; i++) {
+		double m = (buf[2 * i] + buf[2 * i + 1]) * 0.5;
+		buf[2 * i] = m;
+		buf[2 * i + 1] = m;
 	}
 }
 
-void mono_process_s32(int32_t *frames, int frame_count, int channels) {
-	if (!mono_enabled || channels != 2 || frame_count <= 0 || !frames) {
-		return;
-	}
-	for (int n = 0; n < frame_count; n++) {
-		int32_t m = (int32_t)(((int64_t)frames[n * 2] + (int64_t)frames[n * 2 + 1]) / 2);
-		frames[n * 2] = m;
-		frames[n * 2 + 1] = m;
-	}
-}
+bool soundfield_dsp_active(int channels) { return sf_enabled && sf_width != 100 && channels == 2; }
 
-void soundfield_process(short *frames, int frame_count, int channels) {
-	int w = sf_width;
-	// Stereo only, exactly as the original: there is no width to speak of in a
-	// mono stream, and the module has nothing to say about anything else.
-	if (!sf_enabled || w == 100 || channels != 2 || frame_count <= 0 || !frames) {
-		return;
-	}
-
-	for (int n = 0; n < frame_count; n++) {
-		int l = frames[n * 2];
-		int r = frames[n * 2 + 1];
-		int sum = l + r;
-		int d = ((r - l) * w) / 100;
-
-		int out_l = (sum - d) / 2;
-		int out_r = (sum + d) / 2;
-
-		if (out_l > 32767) {
-			out_l = 32767;
-		} else if (out_l < -32768) {
-			out_l = -32768;
-		}
-		if (out_r > 32767) {
-			out_r = 32767;
-		} else if (out_r < -32768) {
-			out_r = -32768;
-		}
-
-		frames[n * 2] = (short)out_l;
-		frames[n * 2 + 1] = (short)out_r;
-	}
-}
-
-void soundfield_process_s32(int32_t *frames, int frame_count, int channels) {
-	int w = sf_width;
-	if (!sf_enabled || w == 100 || channels != 2 || frame_count <= 0 || !frames) {
-		return;
-	}
-
-	for (int n = 0; n < frame_count; n++) {
-		// 64-bit throughout: L + R already overflows 32 bits, and the
-		// difference times a width of 2.00 overflows it twice over.
-		int64_t l = frames[n * 2];
-		int64_t r = frames[n * 2 + 1];
-		int64_t sum = l + r;
-		int64_t d = ((r - l) * w) / 100;
-
-		int64_t out_l = (sum - d) / 2;
-		int64_t out_r = (sum + d) / 2;
-
-		if (out_l > INT32_MAX) {
-			out_l = INT32_MAX;
-		} else if (out_l < INT32_MIN) {
-			out_l = INT32_MIN;
-		}
-		if (out_r > INT32_MAX) {
-			out_r = INT32_MAX;
-		} else if (out_r < INT32_MIN) {
-			out_r = INT32_MIN;
-		}
-
-		frames[n * 2] = (int32_t)out_l;
-		frames[n * 2 + 1] = (int32_t)out_r;
+// Mid/side, as the stock module: L' = mid - width * side, R' = mid + width * side.
+//
+// Wider than 1.00 it can clip: L' = L (1 + w) / 2 + R (1 - w) / 2, so a sound
+// with its channels in opposite phase comes out w times louder. Over 1.00 the
+// output is divided by the width, which is exactly that worst case: -1.6 dB
+// at 1.20, -3.5 at 1.50, -6 at 2.00 (A17). Narrowing needs nothing.
+void soundfield_dsp_run(double *buf, int n) {
+	double w = sf_width / 100.0;
+	double g = w > 1.0 ? 1.0 / w : 1.0;
+	for (int i = 0; i < n; i++) {
+		double l = buf[2 * i], r = buf[2 * i + 1];
+		double mid = (l + r) * 0.5, side = (r - l) * 0.5 * w;
+		buf[2 * i] = (mid - side) * g;
+		buf[2 * i + 1] = (mid + side) * g;
 	}
 }
 
@@ -2429,7 +2305,7 @@ static void crossfeed_prepare(int sample_rate) {
 	if (alpha < 0.0) {
 		alpha = 0.0;
 	}
-	cf_alpha_q15 = (int)(alpha * 32768.0 + 0.5);
+	cf_alpha = alpha;
 
 	int samples = (int)(((long long)cf_delay_us * sample_rate + 500000) / 1000000);
 	if (samples < 0) {
@@ -2440,13 +2316,35 @@ static void crossfeed_prepare(int sample_rate) {
 	}
 	cf_delay_samples = samples;
 
-	// Strength and normalisation. A mono signal (L == R) would come out at
-	// 1 + feed, so everything is divided by that: switching crossfeed on does
-	// not raise the level or push a track already at full scale into clipping.
-	double feed = (double)cf_level / 100.0;
-	double norm = 1.0 / (1.0 + feed);
-	cf_direct_q15 = (int)(norm * 32768.0 + 0.5);
-	cf_feed_q15 = (int)(feed * norm * 32768.0 + 0.5);
+	// k = level / (1 + level): what the bass of a sound on one side brings to
+	// the other ear, and the same reduction of the difference between the ears
+	// in the bass that dividing by (1 + level) used to give.
+	double level = (double)cf_level / 100.0;
+	cf_feed = level / (1.0 + level);
+
+	// The worst an ear can get: its own channel through (1 - C) and the other
+	// through C, with C = k * low-pass * delay, both at full scale and in
+	// phase -- |1 - C| + |C| at the frequency where that is largest. Over 1.0
+	// it clips, and the whole output comes down by that much. Looked for on a
+	// log grid from 20 Hz; it runs only when a setting or the rate changes.
+	double worst = 1.0;
+	for (int i = 0; i <= 160; i++) {
+		double hz = 20.0 * pow(1000.0, i / 160.0);
+		if (hz * 2.0 >= sample_rate) {
+			break;
+		}
+		double w = 2.0 * M_PI * hz / sample_rate;
+		// H = alpha / (1 - (1 - alpha) e^-jw), then the delay e^-jwd.
+		double dr = 1.0 - (1.0 - alpha) * cos(w), di = (1.0 - alpha) * sin(w);
+		double hr = alpha * dr / (dr * dr + di * di), hi = -alpha * di / (dr * dr + di * di);
+		double cr = cos(w * samples), ci = -sin(w * samples);
+		double re = cf_feed * (hr * cr - hi * ci), im = cf_feed * (hr * ci + hi * cr);
+		double ear = hypot(1.0 - re, -im) + hypot(re, im);
+		if (ear > worst) {
+			worst = ear;
+		}
+	}
+	cf_guard = 1.0 / worst;
 }
 
 void crossfeed_reset(void) {
@@ -2496,95 +2394,69 @@ int crossfeed_get_delay(void) { return cf_delay_us; }
 // One sample into the line, one out of the other end, low-passed. A delay of
 // zero samples means no trip around the head: the sample itself is read back,
 // not the previous one.
-static inline int32_t cf_step(cf_channel_t *c, int32_t sample) {
+static inline double cf_step(cf_channel_t *c, double sample) {
 	c->line[c->pos] = sample;
 	int read = c->pos - cf_delay_samples;
 	if (read < 0) {
 		read += CF_DELAY_MAX_SAMPLES;
 	}
-	int32_t delayed = c->line[read];
+	double delayed = c->line[read];
 	c->pos++;
 	if (c->pos >= CF_DELAY_MAX_SAMPLES) {
 		c->pos = 0;
 	}
-	c->lp += (int32_t)(((int64_t)(delayed - c->lp) * cf_alpha_q15) >> 15);
+	c->lp += (delayed - c->lp) * cf_alpha;
 	return c->lp;
 }
 
-void crossfeed_process(short *frames, int frame_count, int channels, int sample_rate) {
-	if (!cf_enabled || channels != 2 || frame_count <= 0 || !frames) {
-		return;
-	}
+bool crossfeed_dsp_active(int channels) { return cf_enabled && channels == 2; }
+
+void crossfeed_dsp_run(double *buf, int n, int sample_rate) {
 	crossfeed_prepare(sample_rate);
-
-	for (int n = 0; n < frame_count; n++) {
-		int32_t l = frames[n * 2];
-		int32_t r = frames[n * 2 + 1];
-
+	double k = cf_feed, g = cf_guard;
+	for (int i = 0; i < n; i++) {
+		double l = buf[2 * i], r = buf[2 * i + 1];
 		// Both channels are filtered before the mix: what reaches an ear is the
-		// opposite channel as it was, not an already mixed signal.
-		int32_t lp_l = cf_step(&cf_left, l);
-		int32_t lp_r = cf_step(&cf_right, r);
-
-		int32_t out_l = (int32_t)(((int64_t)l * cf_direct_q15 + (int64_t)lp_r * cf_feed_q15) >> 15);
-		int32_t out_r = (int32_t)(((int64_t)r * cf_direct_q15 + (int64_t)lp_l * cf_feed_q15) >> 15);
-
-		if (out_l > 32767) {
-			out_l = 32767;
-		}
-		if (out_l < -32768) {
-			out_l = -32768;
-		}
-		if (out_r > 32767) {
-			out_r = 32767;
-		}
-		if (out_r < -32768) {
-			out_r = -32768;
-		}
-
-		frames[n * 2] = (short)out_l;
-		frames[n * 2 + 1] = (short)out_r;
+		// opposite channel as it was, not an already mixed signal. With l equal
+		// to r the two filters hold the same numbers, and the difference is
+		// exactly zero.
+		double lp_l = cf_step(&cf_left, l);
+		double lp_r = cf_step(&cf_right, r);
+		double d = (lp_r - lp_l) * k;
+		buf[2 * i] = (l + d) * g;
+		buf[2 * i + 1] = (r - d) * g;
 	}
 }
 
-void crossfeed_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate) {
-	if (!cf_enabled || channels != 2 || frame_count <= 0 || !frames) {
-		return;
+// Settings only, for choosing an output depth before a stream opens: whether
+// some effect is switched on at a value that changes the sound. The graphic
+// equaliser and MSEB count when any band is off zero, the parametric when any
+// band is on and does something.
+bool effects_settings_alter(void) {
+	if (eq_enabled) {
+		for (int i = 0; i < EQ_BANDS; i++) {
+			if (band_gain_db[i] != 0) {
+				return true;
+			}
+		}
 	}
-	crossfeed_prepare(sample_rate);
-
-	// At 32 bits every intermediate stays in 64: the sample already fills most
-	// of the word, and multiplying it by a Q15 factor would overflow it.
-	for (int n = 0; n < frame_count; n++) {
-		int64_t l = frames[n * 2];
-		int64_t r = frames[n * 2 + 1];
-
-		// The delay line holds the shifted-down version: the low-pass works on
-		// smaller numbers and full resolution buys nothing here, since this
-		// signal is attenuated and summed under the direct one anyway.
-		int32_t lp_l = cf_step(&cf_left, (int32_t)(l >> 8));
-		int32_t lp_r = cf_step(&cf_right, (int32_t)(r >> 8));
-
-		// Multiplied by 256 rather than shifted left by eight: left-shifting a
-		// negative value is undefined behaviour in C, and samples are negative
-		// half the time. The compiler emits a shift either way.
-		int64_t out_l = (l * cf_direct_q15 + (int64_t)lp_r * 256 * cf_feed_q15) >> 15;
-		int64_t out_r = (r * cf_direct_q15 + (int64_t)lp_l * 256 * cf_feed_q15) >> 15;
-
-		if (out_l > INT32_MAX) {
-			out_l = INT32_MAX;
+	if (mseb_enabled) {
+		for (int i = 0; i < MSEB_BANDS; i++) {
+			if (mseb_value[i] != 0) {
+				return true;
+			}
 		}
-		if (out_l < INT32_MIN) {
-			out_l = INT32_MIN;
-		}
-		if (out_r > INT32_MAX) {
-			out_r = INT32_MAX;
-		}
-		if (out_r < INT32_MIN) {
-			out_r = INT32_MIN;
-		}
-
-		frames[n * 2] = (int32_t)out_l;
-		frames[n * 2 + 1] = (int32_t)out_r;
 	}
+	if (peq_enabled) {
+		if (peq_preamp_tenths != 0) {
+			return true;
+		}
+		for (int i = 0; i < PEQ_BANDS; i++) {
+			const peq_band_t *b = &peq_bands[i];
+			if (b->on && (b->gain_tenths != 0 || !filter_uses_gain(peq_filter_type(b->type)))) {
+				return true;
+			}
+		}
+	}
+	return (sf_enabled && sf_width != 100) || cf_enabled || mono_enabled || (bal_enabled && bal_tenths != BALANCE_CENTRE);
 }

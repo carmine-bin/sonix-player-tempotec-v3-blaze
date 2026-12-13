@@ -314,6 +314,8 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 	if (!opened && in_bits != 24) {
 		opened = audio_external_begin_latency((int)rate, (int)channels, (int)in_bits, buffer_ms);
 	}
+	// What the phone plays is music for the headphones: the effects apply.
+	audio_external_effects(opened);
 	if (!opened) {
 		fprintf(stderr, "btreceiver: the output would not take %u Hz %u bit\n", rate, in_bits);
 		set_error(tr("btreceiver_output_refused"));

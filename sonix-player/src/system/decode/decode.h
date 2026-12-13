@@ -118,6 +118,15 @@ uint64_t decoder_read_pcm_frames_s16(decoder_t *dec, uint64_t frame_count, short
 // MP3/Vorbis fall back to their 16-bit decode widened in place.
 uint64_t decoder_read_pcm_frames_s32(decoder_t *dec, uint64_t frame_count, int32_t *pBuffer);
 
+// MP3 and Vorbis decode to floating point natively, and a loud master's
+// lossy encode routinely comes back with peaks a dB or two over full scale.
+// Through the 16- or 32-bit reads above those are clipped in the decoder,
+// before ReplayGain or an equaliser could bring them down (A6). This read
+// keeps them: interleaved float, full scale at 1.0, nothing clamped. False
+// from has_float, and 0 from the read, for every other format.
+bool decoder_has_float(const decoder_t *dec);
+uint64_t decoder_read_pcm_frames_f32(decoder_t *dec, uint64_t frame_count, float *pBuffer);
+
 // True when what comes out of decoder_read_pcm_frames_s32() is not audio the
 // caller may touch. Only DoP does this: its frames are DSD bits with a marker
 // byte the DAC looks for, and a gain change or an EQ band would scramble the

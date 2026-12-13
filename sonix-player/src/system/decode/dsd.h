@@ -46,6 +46,11 @@ uint64_t dsd_total_frames(const dsd_file_t *d); // in output frames
 bool dsd_to_pcm(dsd_file_t *d);
 bool dsd_is_pcm(const dsd_file_t *d);
 
+// The compensation filter that follows the CIC in the PCM path, for the
+// self-check: the first half and the centre of a symmetric FIR of *taps taps,
+// in Q30 with the PCM path's sqrt(2) of gain folded in.
+const int32_t *dsd_pcm_filter(int *taps);
+
 // From the next read on, raw DSD instead of DoP: each 32-bit slot holds four
 // bytes of one channel in DSD_U32_BE order (earliest byte first in memory,
 // earliest bit at the top), at a 32nd of the DSD rate. For a USB DAC opened

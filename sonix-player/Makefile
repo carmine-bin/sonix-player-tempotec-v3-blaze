@@ -534,15 +534,34 @@ test:
 	$(TEST_DIR)/wifi_selftest $(TEST_DIR)
 	$(CC) -O2 -Wall -I. tools/axpcharge_selftest.c -o $(TEST_DIR)/axpcharge_selftest
 	$(TEST_DIR)/axpcharge_selftest $(TEST_DIR) > $(TEST_DIR)/axpcharge_selftest.log
-	$(CC) -O2 -Wall -I. tools/direct_selftest.c src/system/audio/eq.c src/system/audio/replaygain.c \
-		src/system/core/config.c -lpthread -lm -o $(TEST_DIR)/direct_selftest
+	$(CC) -O2 -Wall -I. tools/direct_selftest.c src/system/dsp/dsp.c src/system/audio/eq.c \
+		src/system/audio/replaygain.c src/system/core/config.c -lpthread -lm -o $(TEST_DIR)/direct_selftest
 	$(TEST_DIR)/direct_selftest $(TEST_DIR) > $(TEST_DIR)/direct_selftest.log 2>&1
 	$(CC) -O2 -Wall -I. tools/usbdac_selftest.c -o $(TEST_DIR)/usbdac_selftest
 	$(TEST_DIR)/usbdac_selftest $(TEST_DIR)
 	$(CC) -O2 -Wall -Wextra -I. renderer/dmrd.c -lpthread -o $(TEST_DIR)/dmrd_host
 	$(CC) -O2 -Wall -I. tools/http_stream_selftest.c src/system/net/http.c -lpthread -o $(TEST_DIR)/http_stream_selftest
 	python3 tools/dlna_selftest.py $(TEST_DIR)/dmrd_host $(TEST_DIR)/http_stream_selftest
+	$(MAKE) --no-print-directory bench
 	@echo "test: all self-checks passed."
+
+# The audio bench (tools/audiobench.c): the real effects code, through the
+# entry points audio.c calls, measured against fixed targets, with today's
+# known failures in tools/audiobench-conocidos.txt.
+AUDIOBENCH_SRCS = src/system/dsp/dsp.c src/system/dsp/downmix.c src/system/dsp/resample.c src/system/audio/speed.c \
+				  src/system/audio/eq.c \
+				  src/system/audio/replaygain.c \
+				  src/system/core/config.c src/system/decode/dsd.c
+AUDIOBENCH_HDRS = tools/audiobench_signals.h src/system/dsp/dsp.h src/system/dsp/downmix.h src/system/dsp/resample.h src/system/audio/speed.h src/system/audio/effects.h \
+				  src/system/audio/eq.h src/system/audio/replaygain.h
+
+$(TEST_DIR)/audiobench: tools/audiobench.c $(AUDIOBENCH_HDRS) $(AUDIOBENCH_SRCS)
+	@mkdir -p $(TEST_DIR)
+	$(CC) -O2 -Wall -I. tools/audiobench.c $(AUDIOBENCH_SRCS) -lpthread -lm -o $@
+
+.PHONY: bench
+bench: $(TEST_DIR)/audiobench
+	$(TEST_DIR)/audiobench $(TEST_DIR) tools/audiobench-conocidos.txt
 
 # The flags every target object was compiled with, the optimisation levels
 # included. Rewritten only when they differ, so a change of flags rebuilds

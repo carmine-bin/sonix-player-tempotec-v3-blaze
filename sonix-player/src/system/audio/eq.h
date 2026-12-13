@@ -8,8 +8,9 @@
 // same shape as the stock player's "geq_band_gain" (10 bands): peaking
 // biquads at the standard octave centres, +/-12 dB per band.
 //
-// The UI thread sets gains; the audio thread calls eq_process() on every
-// buffer and quietly rebuilds its filter state when something changed.
+// The UI thread sets gains; the audio thread runs every effect in this file
+// through src/system/dsp/dsp.c, which rebuilds the filters when something
+// changed. The per-sample halves are in effects.h.
 
 #define EQ_BANDS 10
 #define EQ_GAIN_MIN_DB (-12)
@@ -250,10 +251,6 @@ bool soundfield_get_enabled(void);
 void soundfield_set_width(int hundredths); // clamped and snapped to the step
 int soundfield_get_width(void);
 
-// In place on interleaved PCM, audio thread only. A no-op when the module is
-// off, when the width is 1.00, or when the stream is not stereo.
-void soundfield_process(short *frames, int frame_count, int channels);
-void soundfield_process_s32(int32_t *frames, int frame_count, int channels);
 
 // ---------------------------------------------------------------------------
 // Channel balance
@@ -283,10 +280,6 @@ bool balance_get_enabled(void);
 void balance_set_value(int tenths_db); // clamped and snapped to the step
 int balance_get_value(void);
 
-// In place on interleaved PCM, audio thread only. A no-op when off, when
-// centred, or on anything that is not stereo.
-void balance_process(short *frames, int frame_count, int channels);
-void balance_process_s32(int32_t *frames, int frame_count, int channels);
 
 // ---------------------------------------------------------------------------
 // Mono
@@ -299,10 +292,6 @@ void balance_process_s32(int32_t *frames, int frame_count, int channels);
 void mono_set_enabled(bool enabled);
 bool mono_get_enabled(void);
 
-// In place on interleaved PCM, audio thread only. A no-op when off or on
-// anything that is not stereo.
-void mono_process(short *frames, int frame_count, int channels);
-void mono_process_s32(int32_t *frames, int frame_count, int channels);
 
 // ---------------------------------------------------------------------------
 // Crossfeed
@@ -316,22 +305,41 @@ void mono_process_s32(int32_t *frames, int frame_count, int channels);
 // and becomes fatiguing. Crossfeed puts back by hand what headphones remove: a
 // delayed, low-passed copy of the opposite channel is added to each ear.
 //
-//     delayed  = the opposite channel, shifted back a few tens of
-//                microseconds (the path around the head)
+//     delayed  = shifted back a few hundred microseconds (the path around
+//                the head)
 //     darkened = one-pole low-pass (the head absorbing highs)
-//     output   = direct + level * darkened, normalised
+//     k        = level / (1 + level)
+//     left'    = left + k * (darkened delayed right - darkened delayed left)
 //
-// The normalisation matters: without it a track already at full scale distorts
-// the moment crossfeed is switched on. The division is by (1 + level), exactly
-// the gain a mono signal would pick up.
+// What reaches an ear is its own channel plus the difference the other one
+// makes, darkened and late: the same filter on both, as Bauer's crossfeed and
+// bs2b do it. A sound in the centre (left equal to right) has no difference,
+// so it comes out exactly as it went in, at every frequency. Up to 1.3.0.7
+// the copy was simply added and everything divided by (1 + level), which
+// left the centre -- voices, bass, kick -- up to 7 dB down around 1 kHz,
+// where the late copy arrives out of phase (A9 in the fix list).
+//
+// A sound panned to one side reaches the other ear k times, low-passed: at
+// the default 60 % that is -8.5 dB in the bass, and the difference between
+// the ears in the bass is cut by 12 dB, as before.
+//
+// The delay is 0 by default. The one-pole low-pass already delays the bass by
+// 1 / (2 pi cutoff), some 230 us at 700 Hz, which is the time difference
+// between the ears that bs2b relies on. An explicit delay on top makes the
+// difference arrive turned past 90 degrees around 1 kHz, where it adds instead
+// of subtracting: sounds panned to the sides come up by 3 dB there at 300 us.
+// The setting stays for anyone who wants that, and the level is lowered by
+// exactly what the settings in use need to keep any pair of tones at full
+// scale from clipping: 0.8 dB at the defaults, 3.9 at 600 us and 100 %.
 //
 // Three integer parameters:
 //   * level, in hundredths: how much of the other channel arrives;
 //   * cutoff, in hertz: where the darkening starts;
 //   * delay, in microseconds: the path around the head.
 //
-// The defaults (60%, 700 Hz, 300 us) are where the literature converges and
-// match the classic tuning of the most widely used crossfeed.
+// The defaults (60 %, 700 Hz, 0 us) are bs2b's classic tuning: the cutoff
+// where the head starts to shadow, and the level where the literature
+// converges.
 // ---------------------------------------------------------------------------
 
 #define CROSSFEED_LEVEL_MIN 10 // 10%: barely perceptible
@@ -347,7 +355,7 @@ void mono_process_s32(int32_t *frames, int frame_count, int channels);
 #define CROSSFEED_DELAY_MIN 0 // microseconds
 #define CROSSFEED_DELAY_MAX 600
 #define CROSSFEED_DELAY_STEP 20
-#define CROSSFEED_DELAY_DEFAULT 300
+#define CROSSFEED_DELAY_DEFAULT 0
 
 void crossfeed_set_enabled(bool enabled); // saved to config
 bool crossfeed_get_enabled(void);
@@ -363,12 +371,6 @@ int crossfeed_get_delay(void);
 // of the previous track is audible through the opposite channel.
 void crossfeed_reset(void);
 
-// In place on interleaved PCM, audio thread only. A no-op when off or on
-// anything that is not stereo. The sample rate is genuinely needed: both the
-// cutoff and the delay are in physical units, and at 192 kHz they span four
-// times as many samples as at 48.
-void crossfeed_process(short *frames, int frame_count, int channels, int sample_rate);
-void crossfeed_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate);
 
 // ---------------------------------------------------------------------------
 // Direct: the decoded samples go to the output as they are.
@@ -383,15 +385,5 @@ void crossfeed_process_s32(int32_t *frames, int frame_count, int channels, int s
 // ---------------------------------------------------------------------------
 void direct_set_enabled(bool enabled);
 bool direct_get_enabled(void);
-
-// Applies MSEB + the graphic EQ in place to interleaved signed 16-bit PCM,
-// with automatic pre-gain so boosted bands cannot clip. A no-op when both are
-// disabled/flat. Audio thread only.
-void eq_process(short *frames, int frame_count, int channels, int sample_rate);
-
-// The same chain for the hi-res path: interleaved signed 32-bit samples
-// (24-bit sources left-justified), sharing every filter's state with the
-// 16-bit entry -- the two are never used at once.
-void eq_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate);
 
 #endif // EQ_H

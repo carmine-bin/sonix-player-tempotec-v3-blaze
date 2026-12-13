@@ -680,6 +680,11 @@ static void *audio_main(void *arg) {
 			int out_rate = dsd ? fmt.rate * 2 : fmt.rate;
 			dop_phase = 0;
 			output_open = audio_external_begin_latency(out_rate, 2, 32, output_ms());
+			// PCM from the host is music for the headphones, and gets the
+			// effects. DoP and native DSD are bits the DAC has to see as they
+			// were sent. A buffer that turns out to be DoP is dropped and the
+			// output opened again before anything of it is written (below).
+			audio_external_effects(output_open && !dop && !dsd);
 			if (!output_open) {
 				// Say so, but keep reading: the gadget's OUT endpoint has to
 				// go on being drained or the host sees a device that stopped
